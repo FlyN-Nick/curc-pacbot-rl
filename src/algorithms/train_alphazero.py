@@ -102,7 +102,7 @@ def main() -> None:
     except ValueError:
         parser.error('--puct_temperature must be a number or "muzero"')
     if not hasattr(models, args.model) or not models.is_policy_value(getattr(models, args.model)):
-        parser.error(f"--model must be a policy and value network (PVNetV2, PVNetV2Wide or MazeGraphPVNet), got {args.model!r}")
+        parser.error(f"--model must be a policy and value network (PVNetV2, PVNetV2Wide, MazeGraphPVNet or MazeGraphPVNetWide), got {args.model!r}")
     if args.speed_sampling not in utils.SPEED_SAMPLING_MODES:
         parser.error(f"--speed_sampling must be one of {utils.SPEED_SAMPLING_MODES}")
     if args.max_speed < utils.MIN_SPEED:

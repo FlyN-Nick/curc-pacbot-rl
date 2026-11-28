@@ -268,3 +268,12 @@ class MazeGraphPVNet(MazeGraphQNet):
         at_pacman = h[torch.arange(h.shape[0], device=h.device), pacman]
         value = self.value_head(torch.cat([at_pacman, h.mean(dim=1), whole], dim=1)).squeeze(1)
         return self.head(h, whole, pacman), value
+
+
+class MazeGraphPVNetWide(MazeGraphPVNet):
+    """
+    MazeGraphPVNet twice as wide (96 features a node instead of 48): about 3.8x the parameters
+    (~580K) and ~2.5x the CPU time a batch.
+    """
+
+    DIM = 96
