@@ -17,6 +17,7 @@ Pieces of AlphaZero-style training (algorithms/train_alphazero.py) with Gumbel s
 
 from __future__ import annotations
 
+import copy
 import json
 import os
 from collections import deque
@@ -190,6 +191,17 @@ class Targets:
             pending.popleft()
         return done
 
+    def cut(self, game: int) -> list[Example]:
+        """Completes a game's remaining moves when it is cut short (not over): each bootstraps
+        from the search value of the last move's state, past the rewards up to it; that last move
+        has no later value to bootstrap from and is dropped."""
+        pending = list(self._pending[game])
+        self._pending[game].clear()
+        if not pending:
+            return []
+        last_value = pending[-1][3]
+        return [self._complete(pending[i:-1], last_value) for i in range(len(pending) - 1)]
+
     def end(self, game: int) -> list[Example]:
         pending = list(self._pending[game])
         self._pending[game].clear()
@@ -272,7 +284,7 @@ def losses(net: torch.nn.Module, batch: Batch) -> tuple[torch.Tensor, torch.Tens
 def evaluate_games(net: torch.nn.Module, device: torch.device, env_version: int, obs_config,
                    speeds, seeds, search: GumbelConfig | None = None, max_steps: int | None = None,
                    search_seed: int = 0, evaluator=None, on_done=None, move_log: str | None = None,
-                   log_key: str = "") -> list[dict]:
+                   log_key: str = "", stall_end: int | None = None, cpu_tail: int = 0) -> list[dict]:
     """
     Plays one game per (speed, seed) from the normal start, all at once, until each loses a
     life, clears the board or reaches max_steps (10,000), or with utils.full_game() until it
@@ -291,6 +303,16 @@ def evaluate_games(net: torch.nn.Module, device: torch.device, env_version: int,
     the stopped run, in the same places in the batch, so each search draws the same random
     numbers and the results are those of a run that was never stopped (given the same
     network outputs). A log of a different evaluation is moved aside to FILE.stale.
+
+    Stalls: a game's quiet stretch is a run of moves in which its score, lives and board don't
+    change. Each game's result says whether it stalled (a quiet stretch of at least STALL_FLAG,
+    1,000 moves), its longest quiet stretch, and the move its first stall began on. With
+    `stall_end`, a game also ends once a quiet stretch reaches that many moves (as a stalled robot
+    would score nothing more in a match); by default games play on to the end.
+
+    `cpu_tail`: once that many games or fewer are still playing, the search evaluates on the CPU
+    (a copy of the network) instead of the GPU, which is faster for a handful of games on a busy
+    GPU. The games play the same way, up to the devices' rounding. 0 (the default) never switches.
     """
     full = full_game()
     if max_steps is None:
@@ -301,20 +323,27 @@ def evaluate_games(net: torch.nn.Module, device: torch.device, env_version: int,
         for seed in seeds:
             env = make_gym(speed_configuration(speed), env_version)
             env.seed = seed
-            games.append({"speed": speed, "seed": seed, "env": env, "steps": 0, "done": False})
+            games.append({"speed": speed, "seed": seed, "env": env, "steps": 0, "done": False,
+                          "state": game_progress_key(env), "quiet": 0, "longest_quiet": 0, "stall_start": None,
+                          "stall_ended": False})
     if search is not None and evaluator is None:
         evaluator = NetworkEvaluator(net, device, max_batch=len(games))
-    logged, log = _open_move_log(move_log, {
+    header = {
         "key": log_key, "env_version": env_version, "speeds": list(speeds), "seeds": list(seeds),
         "search": repr(search), "search_seed": search_seed, "max_steps": max_steps, "full_game": full,
         "latency_max": latency_max(), "evaluator": type(evaluator).__name__,
-        "temperature": getattr(evaluator, "temperature", None)})
+        "temperature": getattr(evaluator, "temperature", None)}
+    if stall_end is not None:  # (only when on, so logs made without it still match)
+        header["stall_end"] = stall_end
+    logged, log = _open_move_log(move_log, header)
     step = 0
     while True:
         live = [g for g in games if not g["done"]]
         if not live:
             break
         envs: list[PacmanGym] = [g["env"] for g in live]
+        if search is not None and len(live) <= cpu_tail and step >= len(logged):
+            evaluator = _on_cpu(evaluator)
         if step < len(logged):  # replaying a stopped run's moves
             actions = logged[step]
             if len(actions) != len(live):
@@ -333,13 +362,43 @@ def evaluate_games(net: torch.nn.Module, device: torch.device, env_version: int,
         for g, action in zip(live, actions):
             _, done = g["env"].step(int(action))
             g["steps"] += 1
-            if done or g["steps"] >= max_steps:
+            state = game_progress_key(g["env"])
+            if state != g["state"]:
+                g["state"], g["quiet"] = state, 0
+            else:
+                g["quiet"] += 1
+                g["longest_quiet"] = max(g["longest_quiet"], g["quiet"])
+                if g["quiet"] == STALL_FLAG and g["stall_start"] is None:
+                    g["stall_start"] = g["steps"] - STALL_FLAG
+                if stall_end is not None and g["quiet"] >= stall_end:
+                    g["stall_ended"] = True
+            if done or g["steps"] >= max_steps or g["stall_ended"]:
                 g["done"] = True
                 if on_done is not None:
                     on_done(_game_result(g, full))
     if log is not None:
         log.close()
     return [_game_result(g, full) for g in games]
+
+
+STALL_FLAG = 1_000  # a quiet stretch this long (moves) is a stall
+
+
+def game_progress_key(env: PacmanGym) -> tuple:
+    """What a quiet stretch must leave unchanged: the score, lives and board."""
+    return env.score(), env.lives(), env.level()
+
+
+def _on_cpu(evaluator):
+    """The evaluator with a CPU copy of its network (itself if already on the CPU)."""
+    device = getattr(evaluator, "device", None)
+    if device is None or device.type == "cpu":  # (or an evaluator we can't move, e.g. a test's function)
+        return evaluator
+    torch.set_num_threads(min(4, os.cpu_count() or 1))  # a few games: a few threads, leave the rest alone
+    cpu = torch.device("cpu")
+    if isinstance(evaluator, QNetworkEvaluator):
+        return QNetworkEvaluator(copy.deepcopy(evaluator.q_net).to(cpu).eval(), cpu, evaluator.temperature)
+    return NetworkEvaluator(copy.deepcopy(evaluator.net).to(cpu).eval(), cpu)
 
 
 def _open_move_log(path: str | None, header: dict):
@@ -374,4 +433,5 @@ def _game_result(g: dict, full: bool) -> dict:
     cleared = boards > 0 if full else env.is_done() and env.lives() == 3
     return {"speed": g["speed"], "seed": g["seed"], "score": env.score(), "steps": g["steps"],
             "cleared": cleared, "pellets_left": 0 if cleared and not full else env.remaining_pellets(),
-            "boards": boards, "lives": env.lives()}
+            "boards": boards, "lives": env.lives(), "stalled": g["stall_start"] is not None,
+            "longest_quiet": g["longest_quiet"], "stall_start": g["stall_start"], "stall_ended": g["stall_ended"]}

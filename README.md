@@ -102,6 +102,8 @@ PYTHONPATH=.:../model_package ../.venv/bin/python eval_az_seeds.py 48 results.cs
 - Each checkpoint is written as `PATH:SIMULATIONS[:TEMPERATURE]`. The temperature applies to DQN priors and defaults to 0.1; 0.3 worked best.
 - `PACBOT_FULL_GAME=1` plays every game as a full game, adding `boards` (boards cleared) and `lives` (lives left) columns.
 - `PACBOT_LATENCY_MAX=N` plays every game with latency: before each move, a random 0 to N extra game ticks (1 tick is about 42 ms) with Pacman still on his square while the ghosts move, as when the robot carries a move out late. Each game's delays come from its seed, and the search draws its own, so it can't see the real game's coming delays. 0, the default, adds none: games are exactly as without it.
+- Stalls: each row says whether the game stalled (`stalled`: 1,000 moves in which its score, lives and board didn't change), its longest such stretch (`longest_quiet`), the move its first stall began on (`stall_start`), and whether a stall ended it (`stall_ended`). A game ends once it goes `PACBOT_STALL_END` moves (default 2,000) without one changing, since a stalled robot scores nothing more in a match. `PACBOT_STALL_END=0` plays every game to its end.
+- `PACBOT_CPU_TAIL=N` (default 16): once N or fewer games are still playing, the search runs on the CPU, which is faster than a busy GPU for a handful of games. 0 keeps it on the GPU.
 - `src/game_report.py` plays the same seeded games without search and reports how each one ends, and what was going on just before a lost life.
 
 To watch a checkpoint play in the terminal:
