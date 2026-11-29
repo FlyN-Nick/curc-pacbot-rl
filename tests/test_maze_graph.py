@@ -269,7 +269,7 @@ class PolicyValueGraphTests(unittest.TestCase):
         self.assertTrue((logits == 0).all() and (value == 0).all())
 
     def test_which_networks_are_policy_value(self):
-        for cls in (models.PVNetV2, models.PVNetV2Wide, models.MazeGraphPVNet):
+        for cls in (models.PVNetV2, models.PVNetV2Wide, models.MazeGraphPVNet, models.MazeGraphPVNetWide):
             self.assertTrue(models.is_policy_value(cls), cls.__name__)
             self.assertTrue(models.is_policy_value(cls(OBS_SHAPE, NUM_ACTIONS)), cls.__name__)
         for cls in (models.QNetV2, models.QNetV2Wide, models.MazeGraphQNet, models.HRANetV2):
@@ -365,6 +365,22 @@ class GraphAlphaZeroRunTests(unittest.TestCase):
             net.load_state_dict(ck["state_dict"])
             self.assertTrue(models.is_policy_value(net))  # eval_az_seeds.py plays it as AlphaZero
             self.assertTrue((Path(tmp) / "model-best.ckpt.pt").exists())
+
+    def test_the_wide_network_trains_and_loads_from_its_checkpoint(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = subprocess.run(
+                [sys.executable, "-m", "algorithms.train_alphazero", "--no-wandb", "--device", "cpu",
+                 "--checkpoint-dir", tmp, "--model", "MazeGraphPVNetWide", "--num_games", "4", "--num_moves", "40",
+                 "--num_simulations", "2", "--min_buffer", "16", "--batch_size", "8", "--max_speed", "8",
+                 "--eval_every", "1000000", "--search_eval_every", "1000000", "--checkpoint_every", "40"],
+                cwd=SRC, capture_output=True, text=True, timeout=600)
+            self.assertEqual(out.returncode, 0, out.stderr[-2000:])
+            ck = torch.load(Path(tmp) / "model-latest.ckpt.pt", map_location="cpu", weights_only=False)
+            self.assertEqual(ck["config"]["model"], "MazeGraphPVNetWide")
+            net = getattr(models, ck["config"]["model"])(OBS_SHAPE, NUM_ACTIONS)
+            net.load_state_dict(ck["state_dict"])
+            self.assertEqual(net.DIM, 2 * models.MazeGraphPVNet.DIM)
+            self.assertTrue(models.is_policy_value(net))
 
     def test_rejects_a_q_network(self):
         out = subprocess.run([sys.executable, "-m", "algorithms.train_alphazero", "--no-wandb", "--model", "MazeGraphQNet"],

@@ -39,6 +39,7 @@ RAYON_NUM_THREADS=4 uv run --project . --directory src python -m algorithms.trai
 - `--model PVNetV2Wide` trains a network with twice the channels. `--model MazeGraphPVNet` trains MazeGraphQNet's graph network (the maze's squares as a graph, see `model_package/pacbot_rl_models/maze_graph.py`) as a policy and value network:
   - The policy scores each move from the square it leads to, as MazeGraphQNet scores its Q values.
   - The value comes from Pacman's square, the mean over all squares and the whole-board features.
+  - `--model MazeGraphPVNetWide` is the same network twice as wide (96 features a square instead of 48): ~3.8x the parameters and ~2.5x the CPU time.
   - On CUDA its matrix products run in TF32, as in DQN training.
 - `--search puct` trains with classic AlphaZero / MuZero search instead of Gumbel's, in the same batched search, for comparison:
   - It selects moves by PUCT, with Q rescaled by the tree's min and max.
