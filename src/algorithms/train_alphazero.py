@@ -38,7 +38,7 @@ from tqdm import tqdm
 
 import models
 import utils
-from alphazero import (SEARCH_DEFAULTS, SEARCH_RULES, NetworkEvaluator, Targets, TrainingStore, evaluate_games,
+from alphazero import (SEARCH_DEFAULTS, SEARCH_RULES, NetworkEvaluator, Targets, TrainingStore, game_progress_key, evaluate_games,
                        losses, puct_temperature, search_config)
 from pacbot_rs import gumbel_search
 from speed_sampling import SpeedSampler
@@ -65,6 +65,10 @@ HYPERPARAMS = {
     "full_game": False,  # three lives and board after board, as in competition (utils.set_full_game)
     "speed_sampling": "uniform",  # or "equal_moves": each speed in about as many moves (speed_sampling.py)
     "max_speed": 14,  # games at 4..max_speed game ticks per move
+    # A self-play game this many moves without its score, lives or board changing is cut short
+    # (its last moves' value targets bootstrap from the search, as at any other cut): a stalled
+    # game would otherwise play on forever. 0: never.
+    "stall_moves": 2000,
     "c_visit": 50.0,
     "c_scale": 0.1,
     "search_threads": 1,  # 1 was fastest (see GumbelConfig.threads)
@@ -122,6 +126,7 @@ def main() -> None:
         # (and defaults for settings added since)
         config = {**config, **resumed["config"],
                   **{k: v for k, v in config.items() if k in ("num_moves", "search_threads")}}
+        config.setdefault("stall_moves", 0)  # a run from before stalls were cut: as it was
     run = wandb.init(
         project="pacbot-ind-study", group="alphazero", config={**config, "device": str(device), "seed": seed},
         mode="disabled" if args.no_wandb else "online",
@@ -172,6 +177,9 @@ def main() -> None:
     game_speeds = [speed_sampler.draw() for _ in range(cfg.num_games)]
     games = [make_gym(reset_config(speed), ENV_VERSION) for speed in game_speeds]
     game_moves = [0] * cfg.num_games
+    game_progress = [game_progress_key(env) for env in games]  # (score, lives, board): quiet while unchanged
+    game_quiet = [0] * cfg.num_games
+    stalls_cut = 0
 
     def learning_rate(at_step: int) -> float:
         t = min(1.0, at_step / max(1, num_steps))
@@ -230,13 +238,23 @@ def main() -> None:
             reward, done = env.step(int(actions[i]))
             game_moves[i] += 1
             examples += targets.add(i, obs, legal, policy[i], float(value[i]), reward * cfg.reward_scale)
-            if done:
-                examples += targets.end(i)
+            if game_progress_key(env) != game_progress[i]:
+                game_progress[i], game_quiet[i] = game_progress_key(env), 0
+            else:
+                game_quiet[i] += 1
+            stalled = not done and cfg.stall_moves and game_quiet[i] >= cfg.stall_moves
+            if done or stalled:
+                if stalled:
+                    examples += targets.cut(i)
+                    stalls_cut += 1
+                else:
+                    examples += targets.end(i)
                 episode_scores.append(env.score())
                 episode_moves.append(game_moves[i])
                 speed_sampler.record(game_speeds[i], game_moves[i])
                 game_speeds[i], game_moves[i] = speed_sampler.draw(), 0
                 reset_env(env, reset_config(game_speeds[i]))
+                game_progress[i], game_quiet[i] = game_progress_key(env), 0
         store.add(examples)
         t2 = time.perf_counter()
 
@@ -274,6 +292,8 @@ def main() -> None:
                 metrics["train_episode_score"] = float(np.mean(episode_scores))
                 metrics["train_episode_moves"] = float(np.mean(episode_moves))
                 metrics["train_episodes"] = len(episode_scores)
+                metrics["train_stalls_cut"] = stalls_cut
+                stalls_cut = 0
                 episode_scores.clear()
                 episode_moves.clear()
             if moves % cfg.eval_every < cfg.num_games * 20:

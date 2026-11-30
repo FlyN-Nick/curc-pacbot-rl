@@ -13,6 +13,12 @@ The moves are logged to OUT.csv.K.moves (K: the checkpoint's place in the list).
 command again after it is stopped and it resumes: it replays the logged moves (seconds, no search),
 rewrites the finished games' rows and plays on, with the results of a run that was never stopped.
 Delete the .moves files to score from scratch.
+Stalls: each row says whether the game stalled (1,000 moves without its score, lives or board
+changing), its longest such stretch and where its first stall began. A game also ends once it has
+gone PACBOT_STALL_END moves (default 2,000) without one changing, as a stalled robot scores
+nothing more in a match; PACBOT_STALL_END=0 plays every game to its end.
+When PACBOT_CPU_TAIL games (default 16) or fewer are left, the search runs on the CPU, which is
+faster than a busy GPU for so few; PACBOT_CPU_TAIL=0 keeps it on the GPU.
 """
 import csv, hashlib, os, sys, time
 import numpy as np, torch
@@ -23,12 +29,14 @@ utils.set_single_model(True)
 obs_config = utils.replay_buffer_obs_config()
 device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 torch.backends.cudnn.benchmark = True
+stall_end = int(os.environ.get("PACBOT_STALL_END", "2000")) or None
+cpu_tail = int(os.environ.get("PACBOT_CPU_TAIL", "16"))
 lo, _, hi = sys.argv[1].partition("-")
 seeds = range(int(lo), int(hi) + 1) if hi else range(1, int(lo) + 1)
 with open(sys.argv[2], "w", newline="") as f:
     out = csv.writer(f)
     out.writerow(["checkpoint", "sims", "temperature", "speed", "seed", "score", "steps", "cleared", "pellets_left",
-                  "boards", "lives"])
+                  "boards", "lives", "stalled", "longest_quiet", "stall_start", "stall_ended"])
     if utils.full_game():
         print("Full games: three lives, board after board", flush=True)
     for k, spec in enumerate(sys.argv[3:]):
@@ -53,7 +61,8 @@ with open(sys.argv[2], "w", newline="") as f:
 
         def write(r, name=name, sims=sims, temperature=temperature, t=t):
             out.writerow([name, sims, temperature, r["speed"], r["seed"], r["score"], r["steps"], int(r["cleared"]), r["pellets_left"],
-                          r["boards"], r["lives"]])
+                          r["boards"], r["lives"], int(r["stalled"]), r["longest_quiet"],
+                          "" if r["stall_start"] is None else r["stall_start"], int(r["stall_ended"])])
             f.flush()
             finished.append(r)
             if len(finished) % 48 == 0 or len(finished) == total:
@@ -67,10 +76,12 @@ with open(sys.argv[2], "w", newline="") as f:
             with open(move_log) as lf:
                 print(f"  {name} sims {sims}: found {move_log} ({sum(1 for _ in lf) - 1} moves), resuming from it if it is this evaluation's", flush=True)
         res = evaluate_games(net, device, utils.ENV_VERSION, obs_config, utils.training_speeds(), seeds, search=search,
-                             evaluator=evaluator, on_done=write, move_log=move_log, log_key=key)
+                             evaluator=evaluator, on_done=write, move_log=move_log, log_key=key,
+                             stall_end=stall_end, cpu_tail=cpu_tail)
         sc = np.array([r["score"] for r in res])
         by = lambda lo, hi: np.mean([r["score"] for r in res if lo <= r["speed"] <= hi])
         slow = f" 15-18 {by(15, 18):.0f}" if utils.max_speed() > 14 else ""
         boards = f" | boards {np.mean([r['boards'] for r in res]):.2f}" if utils.full_game() else ""
         print(f"{name} sims {sims}{f' temp {temperature}' if temperature != '' else ''}: mean {sc.mean():.0f} (se {sc.std()/np.sqrt(len(sc)):.0f}) | 4-8 {by(4,8):.0f} 9-11 {by(9,11):.0f} "
-              f"12-14 {by(12,14):.0f}{slow} | cleared {np.mean([r['cleared'] for r in res]):.0%}{boards} | {time.perf_counter()-t:.0f}s", flush=True)
+              f"12-14 {by(12,14):.0f}{slow} | cleared {np.mean([r['cleared'] for r in res]):.0%}{boards} | "
+              f"stalled {np.mean([r['stalled'] for r in res]):.1%} | {time.perf_counter()-t:.0f}s", flush=True)
