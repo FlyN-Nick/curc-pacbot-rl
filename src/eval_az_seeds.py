@@ -19,6 +19,8 @@ gone PACBOT_STALL_END moves (default 2,000) without one changing, as a stalled r
 nothing more in a match; PACBOT_STALL_END=0 plays every game to its end.
 When PACBOT_CPU_TAIL games (default 16) or fewer are left, the search runs on the CPU, which is
 faster than a busy GPU for so few; PACBOT_CPU_TAIL=0 keeps it on the GPU.
+PACBOT_LEAF_BATCH (default 1, the exact sequential search) runs that many simulations of a game
+per network call (GumbelConfig.leaf_batch), as a bot playing one game can to use its CPU better.
 """
 import csv, hashlib, os, sys, time
 import numpy as np, torch
@@ -31,6 +33,7 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 torch.backends.cudnn.benchmark = True
 stall_end = int(os.environ.get("PACBOT_STALL_END", "2000")) or None
 cpu_tail = int(os.environ.get("PACBOT_CPU_TAIL", "16"))
+leaf_batch = int(os.environ.get("PACBOT_LEAF_BATCH", "1"))
 lo, _, hi = sys.argv[1].partition("-")
 seeds = range(int(lo), int(hi) + 1) if hi else range(1, int(lo) + 1)
 with open(sys.argv[2], "w", newline="") as f:
@@ -48,11 +51,11 @@ with open(sys.argv[2], "w", newline="") as f:
         alphazero = models.is_policy_value(net)  # AlphaZero or PPO; otherwise a DQN
         temperature = float(temp[0]) if temp else 0.1
         if alphazero:
-            search = search_config(cfg, int(sims), explore=False)  # Gumbel or PUCT, as the run trained
+            search = search_config(cfg, int(sims), explore=False, leaf_batch=leaf_batch)  # Gumbel or PUCT, as the run trained
             evaluator, temperature = None, ""
         else:  # DQN: its own reward scale and discount, AlphaZero's search settings
             search = GumbelConfig(num_simulations=int(sims), discount=cfg["discount_factor"],
-                                  reward_scale=cfg["reward_scale"], gumbel_scale=0.0)
+                                  reward_scale=cfg["reward_scale"], gumbel_scale=0.0, leaf_batch=leaf_batch)
             evaluator = QNetworkEvaluator(net, device, temperature)
         t = time.perf_counter()
         name = path.split("/checkpoints/")[-1]

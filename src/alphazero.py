@@ -54,7 +54,8 @@ def puct_temperature(setting, progress: float) -> float:
     return float(setting)
 
 
-def search_config(cfg, num_simulations: int, explore: bool, threads: int = 1, progress: float = 0.0) -> GumbelConfig:
+def search_config(cfg, num_simulations: int, explore: bool, threads: int = 1, progress: float = 0.0,
+                  leaf_batch: int = 1) -> GumbelConfig:
     """
     The search an AlphaZero run trains with (explore: Gumbel or Dirichlet noise and, for PUCT,
     sampled moves) or plays with (no exploration), from its settings (a checkpoint's config or
@@ -75,7 +76,7 @@ def search_config(cfg, num_simulations: int, explore: bool, threads: int = 1, pr
                         threads=threads, puct=rule == "puct", c_puct=float(get("c_puct")),
                         c_puct_base=float(get("c_puct_base")), dirichlet_alpha=float(get("dirichlet_alpha")),
                         dirichlet_fraction=float(get("dirichlet_fraction")),
-                        temperature=puct_temperature(get("puct_temperature"), progress))
+                        temperature=puct_temperature(get("puct_temperature"), progress), leaf_batch=leaf_batch)
 
 
 class NetworkEvaluator:
@@ -327,10 +328,10 @@ def evaluate_games(net: torch.nn.Module, device: torch.device, env_version: int,
                           "state": game_progress_key(env), "quiet": 0, "longest_quiet": 0, "stall_start": None,
                           "stall_ended": False})
     if search is not None and evaluator is None:
-        evaluator = NetworkEvaluator(net, device, max_batch=len(games))
+        evaluator = NetworkEvaluator(net, device, max_batch=len(games) * search.leaf_batch)
     header = {
         "key": log_key, "env_version": env_version, "speeds": list(speeds), "seeds": list(seeds),
-        "search": repr(search), "search_seed": search_seed, "max_steps": max_steps, "full_game": full,
+        "search": _search_repr(search), "search_seed": search_seed, "max_steps": max_steps, "full_game": full,
         "latency_max": latency_max(), "evaluator": type(evaluator).__name__,
         "temperature": getattr(evaluator, "temperature", None)}
     if stall_end is not None:  # (only when on, so logs made without it still match)
@@ -399,6 +400,15 @@ def _on_cpu(evaluator):
     if isinstance(evaluator, QNetworkEvaluator):
         return QNetworkEvaluator(copy.deepcopy(evaluator.q_net).to(cpu).eval(), cpu, evaluator.temperature)
     return NetworkEvaluator(copy.deepcopy(evaluator.net).to(cpu).eval(), cpu)
+
+
+def _search_repr(search) -> str:
+    """The search settings for a move log's header; without leaf_batch when it's 1 (the default,
+    the exact sequential search), so logs from before the setting still match."""
+    text = repr(search)
+    if search is not None and search.leaf_batch == 1:
+        text = text.replace(", leaf_batch: 1 }", " }")
+    return text
 
 
 def _open_move_log(path: str | None, header: dict):
