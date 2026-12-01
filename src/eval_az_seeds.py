@@ -19,8 +19,14 @@ gone PACBOT_STALL_END moves (default 2,000) without one changing, as a stalled r
 nothing more in a match; PACBOT_STALL_END=0 plays every game to its end.
 When PACBOT_CPU_TAIL games (default 16) or fewer are left, the search runs on the CPU, which is
 faster than a busy GPU for so few; PACBOT_CPU_TAIL=0 keeps it on the GPU.
+PACBOT_LEAF_BATCH (default 1, the exact sequential search) runs that many simulations of a game
+per network call (GumbelConfig.leaf_batch), as a bot playing one game can to use its CPU better.
+SIMS can instead name a budget (any non-number, e.g. CKPT:mac-graph-b8): its simulations for each
+speed, and simulations per call, come from a JSON file, PACBOT_BUDGETS or else budgets.json in the
+checkpoints folder (the checkpoint's grandparent): {"NAME": {"sims": {"4": 105, ..., "14": 475},
+"leaf_batch": 8 or "waves:16"}}, e.g. what the competition laptop can run in a move's time.
 """
-import csv, hashlib, os, sys, time
+import csv, hashlib, json, os, sys, time
 import numpy as np, torch
 import models, utils
 from alphazero import QNetworkEvaluator, evaluate_games, search_config
@@ -31,6 +37,7 @@ device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 torch.backends.cudnn.benchmark = True
 stall_end = int(os.environ.get("PACBOT_STALL_END", "2000")) or None
 cpu_tail = int(os.environ.get("PACBOT_CPU_TAIL", "16"))
+leaf_batch = int(os.environ.get("PACBOT_LEAF_BATCH", "1"))
 lo, _, hi = sys.argv[1].partition("-")
 seeds = range(int(lo), int(hi) + 1) if hi else range(1, int(lo) + 1)
 with open(sys.argv[2], "w", newline="") as f:
@@ -47,12 +54,23 @@ with open(sys.argv[2], "w", newline="") as f:
         net.load_state_dict(ck["state_dict"]); net = net.to(memory_format=torch.channels_last).eval()
         alphazero = models.is_policy_value(net)  # AlphaZero or PPO; otherwise a DQN
         temperature = float(temp[0]) if temp else 0.1
+        sims_by_speed = leaf_batch_rule = None
+        if not sims.isdigit():  # a named budget: simulations per speed
+            budgets_path = os.environ.get("PACBOT_BUDGETS") or os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(path))), "budgets.json")
+            budget = json.load(open(budgets_path))[sims]
+            sims_by_speed = {int(s): int(n) for s, n in budget["sims"].items()}
+            missing = [s for s in utils.training_speeds() if s not in sims_by_speed]
+            if missing:
+                raise ValueError(f"budget {sims!r} in {budgets_path} has no simulations for speeds {missing}")
+            leaf_batch_rule = budget.get("leaf_batch", leaf_batch)
+            print(f"  budget {sims}: {sims_by_speed}, leaf batch {leaf_batch_rule}", flush=True)
+        n_sims = int(sims) if sims_by_speed is None else max(sims_by_speed.values())  # (per speed when budgeted)
         if alphazero:
-            search = search_config(cfg, int(sims), explore=False)  # Gumbel or PUCT, as the run trained
+            search = search_config(cfg, n_sims, explore=False, leaf_batch=leaf_batch)  # Gumbel or PUCT, as the run trained
             evaluator, temperature = None, ""
         else:  # DQN: its own reward scale and discount, AlphaZero's search settings
-            search = GumbelConfig(num_simulations=int(sims), discount=cfg["discount_factor"],
-                                  reward_scale=cfg["reward_scale"], gumbel_scale=0.0)
+            search = GumbelConfig(num_simulations=n_sims, discount=cfg["discount_factor"],
+                                  reward_scale=cfg["reward_scale"], gumbel_scale=0.0, leaf_batch=leaf_batch)
             evaluator = QNetworkEvaluator(net, device, temperature)
         t = time.perf_counter()
         name = path.split("/checkpoints/")[-1]
@@ -77,7 +95,8 @@ with open(sys.argv[2], "w", newline="") as f:
                 print(f"  {name} sims {sims}: found {move_log} ({sum(1 for _ in lf) - 1} moves), resuming from it if it is this evaluation's", flush=True)
         res = evaluate_games(net, device, utils.ENV_VERSION, obs_config, utils.training_speeds(), seeds, search=search,
                              evaluator=evaluator, on_done=write, move_log=move_log, log_key=key,
-                             stall_end=stall_end, cpu_tail=cpu_tail)
+                             stall_end=stall_end, cpu_tail=cpu_tail, sims_by_speed=sims_by_speed,
+                             leaf_batch_rule=leaf_batch_rule)
         sc = np.array([r["score"] for r in res])
         by = lambda lo, hi: np.mean([r["score"] for r in res if lo <= r["speed"] <= hi])
         slow = f" 15-18 {by(15, 18):.0f}" if utils.max_speed() > 14 else ""

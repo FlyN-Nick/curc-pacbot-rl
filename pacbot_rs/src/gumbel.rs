@@ -27,6 +27,14 @@
 //!   gumbel_scale = 0 (evaluation) there is no noise and the most visited action is played.
 //! - The policy target is the root's visit distribution.
 //!
+//! With `leaf_batch` above 1, each wave runs up to that many simulations in every game before
+//! one network call evaluates all their leaves, so a single game (the bot) evaluates several
+//! states a call instead of one. A wave's later simulations can't see its earlier ones'
+//! results; they see their visits, though ("virtual visits": counted where the rules count
+//! visits, but adding nothing to Q), which steers them elsewhere: at the root, sequential
+//! halving moves on to the next considered action, as it would after a finished simulation.
+//! With leaf_batch = 1 (the default) the search is exactly the one-simulation-a-wave search.
+//!
 //! Rewards are game rewards times `reward_scale`, discounted by `discount` per move; values and
 //! logits come from the evaluator, a Python callable
 //! `(obs: float32 (B, 17, 28, 31), legal: bool (B, 5)) -> (values float32 (B,), logits float32 (B, 5))`.
@@ -79,12 +87,15 @@ pub struct GumbelConfig {
     pub dirichlet_fraction: f32,
     /// The played action is sampled in proportion to visits^(1 / temperature), when exploring
     pub temperature: f32,
+    /// Simulations a game runs per network call (see the module docs): 1, the default, is the
+    /// exact sequential search; more lets one game evaluate several states a call
+    pub leaf_batch: usize,
 }
 
 #[pymethods]
 impl GumbelConfig {
     #[new]
-    #[pyo3(signature = (num_simulations = 32, discount = 0.99, reward_scale = 0.02, c_visit = 50.0, c_scale = 0.1, gumbel_scale = 1.0, max_depth = 64, threads = 1, puct = false, c_puct = 1.25, c_puct_base = 19652.0, dirichlet_alpha = 10.0, dirichlet_fraction = 0.25, temperature = 1.0))]
+    #[pyo3(signature = (num_simulations = 32, discount = 0.99, reward_scale = 0.02, c_visit = 50.0, c_scale = 0.1, gumbel_scale = 1.0, max_depth = 64, threads = 1, puct = false, c_puct = 1.25, c_puct_base = 19652.0, dirichlet_alpha = 10.0, dirichlet_fraction = 0.25, temperature = 1.0, leaf_batch = 1))]
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         num_simulations: usize,
@@ -101,9 +112,13 @@ impl GumbelConfig {
         dirichlet_alpha: f32,
         dirichlet_fraction: f32,
         temperature: f32,
+        leaf_batch: usize,
     ) -> PyResult<Self> {
         if num_simulations < 1 {
             return Err(PyValueError::new_err("num_simulations must be at least 1"));
+        }
+        if leaf_batch < 1 {
+            return Err(PyValueError::new_err("leaf_batch must be at least 1"));
         }
         if max_depth < 1 {
             return Err(PyValueError::new_err("max_depth must be at least 1"));
@@ -129,6 +144,7 @@ impl GumbelConfig {
             dirichlet_alpha,
             dirichlet_fraction,
             temperature,
+            leaf_batch,
         })
     }
 
@@ -148,15 +164,26 @@ struct Node {
     /// Sum over visits of (reward + discount * return after) for each action
     q_sum: [f32; A],
     children: [u32; A],
+    /// Virtual visits: simulations of the current wave through each action, not yet backed up
+    pending: [u32; A],
 }
 
 impl Node {
     fn new(legal: [bool; A], logits: [f32; A], value: f32) -> Self {
-        Self { legal, logits, value, visits: [0; A], q_sum: [0.0; A], children: [NONE; A] }
+        Self { legal, logits, value, visits: [0; A], q_sum: [0.0; A], children: [NONE; A], pending: [0; A] }
     }
 
     fn total_visits(&self) -> u32 {
         self.visits.iter().sum()
+    }
+
+    /// Visits plus virtual visits, where the selection rules count visits
+    fn selection_visits(&self, a: usize) -> u32 {
+        self.visits[a] + self.pending[a]
+    }
+
+    fn total_selection_visits(&self) -> u32 {
+        self.total_visits() + self.pending.iter().sum::<u32>()
     }
 
     fn prior(&self) -> [f32; A] {
@@ -222,8 +249,8 @@ impl Node {
     /// The interior selection rule: argmax(pi'(a) - N(a) / (1 + sum N)).
     fn select_interior(&self, config: &GumbelConfig) -> usize {
         let policy = self.improved_policy(config);
-        let total = self.total_visits() as f32;
-        argmax_legal(&self.legal, |a| policy[a] - self.visits[a] as f32 / (1.0 + total))
+        let total = self.total_selection_visits() as f32;
+        argmax_legal(&self.legal, |a| policy[a] - self.selection_visits(a) as f32 / (1.0 + total))
     }
 
     /// PUCT's choice among the legal actions, with `prior` (the root's may include noise) and Q
@@ -232,11 +259,11 @@ impl Node {
         let (lo, hi) = bounds;
         let normalize = |q: f32| if hi > lo { (q - lo) / (hi - lo) } else { 0.0 };
         let unvisited = normalize(self.mixed_value());
-        let n = self.total_visits() as f32 + 1.0;
+        let n = self.total_selection_visits() as f32 + 1.0;
         let c = config.c_puct + ((n + config.c_puct_base + 1.0) / config.c_puct_base).ln();
         argmax_legal(&self.legal, |a| {
             let q = if self.visits[a] > 0 { normalize(self.q(a)) } else { unvisited };
-            q + c * prior[a] * n.sqrt() / (1.0 + self.visits[a] as f32)
+            q + c * prior[a] * n.sqrt() / (1.0 + self.selection_visits(a) as f32)
         })
     }
 
@@ -352,7 +379,16 @@ struct Search {
     /// PUCT: the root's prior, with exploration noise, and the min and max Q seen in the tree
     root_prior: [f32; A],
     q_bounds: (f32, f32),
-    /// The pending simulation: (node, action, scaled reward) per move, and the state reached
+    /// The wave's simulations, played down the tree but not yet backed up
+    pending: Vec<Simulation>,
+    /// This game's simulations and simulations per wave, and how many it has run
+    num_simulations: usize,
+    leaf_batch: usize,
+    done: usize,
+}
+
+/// A simulation played down the tree: (node, action, scaled reward) per move, and the state reached
+struct Simulation {
     path: Vec<(u32, usize, f32)>,
     leaf: Leaf,
     /// The network's (value, logits) for an expanded leaf, once evaluated
@@ -390,7 +426,7 @@ impl Search {
         }
         let target = self.sequence[k];
         let scores = self.root_scores(config);
-        let eligible: [bool; A] = std::array::from_fn(|a| root.legal[a] && root.visits[a] == target);
+        let eligible: [bool; A] = std::array::from_fn(|a| root.legal[a] && root.selection_visits(a) == target);
         if eligible.iter().any(|&e| e) {
             argmax_legal(&eligible, |a| scores[a])
         } else {
@@ -433,32 +469,38 @@ impl Search {
         argmax_legal(&eligible, |a| scores[a])
     }
 
-    /// Plays simulation `k` down the tree, leaving it pending in self.path / self.leaf.
+    /// Plays simulation `k` down the tree and adds it to the wave's pending simulations, its
+    /// moves counted as virtual visits.
     fn select(&mut self, k: usize, config: &GumbelConfig) {
+        let (path, leaf) = self.descend(k, config);
+        for &(node, action, _) in &path {
+            self.nodes[node as usize].pending[action] += 1;
+        }
+        self.pending.push(Simulation { path, leaf, evaluation: None });
+    }
+
+    fn descend(&mut self, k: usize, config: &GumbelConfig) -> (Vec<(u32, usize, f32)>, Leaf) {
         let mut env = self.root_env.clone();
         env.game_state.seed = self.rng.gen();
         if env.latency_max > 0 {
             // Its own delays, too; drawn only with latency on, so searches without it are unchanged
             env.latency_seed = self.rng.gen();
         }
-        self.path.clear();
+        let mut path = Vec::new();
         let mut node = 0u32;
         let mut action = self.root_action(k, config);
         loop {
             let (reward, done) = env.step(Action::from_index(action));
-            self.path.push((node, action, reward as f32 * config.reward_scale));
+            path.push((node, action, reward as f32 * config.reward_scale));
             if done {
-                self.leaf = Leaf::Terminal;
-                return;
+                return (path, Leaf::Terminal);
             }
             let child = self.nodes[node as usize].children[action];
             if child == NONE {
-                self.leaf = Leaf::Expand(env);
-                return;
+                return (path, Leaf::Expand(env));
             }
-            if self.path.len() >= config.max_depth {
-                self.leaf = Leaf::Bootstrap(child);
-                return;
+            if path.len() >= config.max_depth {
+                return (path, Leaf::Bootstrap(child));
             }
             node = child;
             action = if config.puct {
@@ -476,29 +518,39 @@ impl Search {
         }
     }
 
-    /// Backs the pending simulation up, adding a node for an expanded leaf.
+    /// Backs the wave's simulations up in the order they were played, adding a node for each
+    /// newly expanded leaf.
     fn backprop(&mut self, config: &GumbelConfig) {
-        let mut ret = match (&self.leaf, self.evaluation.take()) {
-            (Leaf::Terminal, _) => 0.0,
-            (Leaf::Bootstrap(node), _) => self.nodes[*node as usize].value,
-            (Leaf::Expand(env), Some((value, logits))) => {
-                let index = self.nodes.len() as u32;
-                self.nodes.push(Node::new(env.action_mask(), logits, value));
-                let (parent, action, _) = *self.path.last().unwrap();
-                self.nodes[parent as usize].children[action] = index;
-                value
+        for sim in std::mem::take(&mut self.pending) {
+            for &(node, action, _) in &sim.path {
+                self.nodes[node as usize].pending[action] -= 1;
             }
-            (Leaf::Expand(_), None) => panic!("an expanded leaf needs an evaluation"),
-        };
-        for &(node, action, reward) in self.path.iter().rev() {
-            ret = reward + config.discount * ret;
-            let node = &mut self.nodes[node as usize];
-            node.visits[action] += 1;
-            node.q_sum[action] += ret;
-            let q = node.q(action);
-            self.q_bounds = (self.q_bounds.0.min(q), self.q_bounds.1.max(q));
+            let mut ret = match (&sim.leaf, sim.evaluation) {
+                (Leaf::Terminal, _) => 0.0,
+                (Leaf::Bootstrap(node), _) => self.nodes[*node as usize].value,
+                (Leaf::Expand(env), Some((value, logits))) => {
+                    let (parent, action, _) = *sim.path.last().unwrap();
+                    // An earlier simulation of the same wave may have expanded this (node,
+                    // action) already (never with leaf_batch = 1): keep its node, and back up
+                    // this simulation's own evaluation (another random outcome of the move)
+                    if self.nodes[parent as usize].children[action] == NONE {
+                        let index = self.nodes.len() as u32;
+                        self.nodes.push(Node::new(env.action_mask(), logits, value));
+                        self.nodes[parent as usize].children[action] = index;
+                    }
+                    value
+                }
+                (Leaf::Expand(_), None) => panic!("an expanded leaf needs an evaluation"),
+            };
+            for &(node, action, reward) in sim.path.iter().rev() {
+                ret = reward + config.discount * ret;
+                let node = &mut self.nodes[node as usize];
+                node.visits[action] += 1;
+                node.q_sum[action] += ret;
+                let q = node.q(action);
+                self.q_bounds = (self.q_bounds.0.min(q), self.q_bounds.1.max(q));
+            }
         }
-        self.leaf = Leaf::Terminal;
     }
 }
 
@@ -542,13 +594,15 @@ fn evaluate(
 }
 
 /// Searches every game in `envs` (left unchanged) with `config.num_simulations` simulations.
+/// `num_simulations` and `leaf_batch`, if given, set them per game instead (one entry per game),
+/// e.g. per speed as a time budget allows; the games still share each wave's network call.
 ///
 /// Returns (actions (B,) uint8: the action to play; policy (B, 5) float32: the improved policy
 /// (PUCT: the visit distribution), the policy target; value (B,) float32: the root's search value, in the network's units;
 /// network_value (B,) float32: the network's value of the root; q (B, 5) float32: the root's
 /// completed Q values, 0 for illegal actions).
 #[pyfunction]
-#[pyo3(signature = (envs, evaluator, config, obs_config, seed))]
+#[pyo3(signature = (envs, evaluator, config, obs_config, seed, num_simulations = None, leaf_batch = None))]
 #[allow(clippy::type_complexity)]
 pub fn gumbel_search<'py>(
     py: Python<'py>,
@@ -557,6 +611,8 @@ pub fn gumbel_search<'py>(
     config: GumbelConfig,
     obs_config: PacmanGymConfiguration,
     seed: u64,
+    num_simulations: Option<Vec<usize>>,
+    leaf_batch: Option<Vec<usize>>,
 ) -> PyResult<(
     Bound<'py, PyArray1<u8>>,
     Bound<'py, PyArray2<f32>>,
@@ -568,6 +624,15 @@ pub fn gumbel_search<'py>(
         return Err(PyValueError::new_err("gumbel_search was given a game that has ended"));
     }
     let n = envs.len();
+    let per_game = |given: Option<Vec<usize>>, default: usize, name: &str| -> PyResult<Vec<usize>> {
+        let values = given.unwrap_or_else(|| vec![default; n]);
+        if values.len() != n || values.iter().any(|&v| v < 1) {
+            return Err(PyValueError::new_err(format!("{name} needs one value of at least 1 per game")));
+        }
+        Ok(values)
+    };
+    let sims = per_game(num_simulations, config.num_simulations, "num_simulations")?;
+    let batches = per_game(leaf_batch, config.leaf_batch, "leaf_batch")?;
     let exec = Exec::new(config.threads)?;
     // Evaluate the roots
     let roots = evaluate(py, &evaluator, &envs.iter().collect::<Vec<_>>(), &obs_config, &exec)?;
@@ -583,7 +648,7 @@ pub fn gumbel_search<'py>(
                 -config.gumbel_scale * (-u.ln()).ln()
             });
             let num_legal = legal.iter().filter(|&&l| l).count();
-            let mut nodes = Vec::with_capacity(config.num_simulations + 1);
+            let mut nodes = Vec::with_capacity(sims[i] + 1);
             nodes.push(Node::new(legal, logits, value));
             let mut root_prior = nodes[0].prior();
             if config.puct && config.gumbel_scale > 0.0 && config.dirichlet_fraction > 0.0 && num_legal > 1 {
@@ -602,35 +667,52 @@ pub fn gumbel_search<'py>(
                 root_env: env,
                 nodes,
                 gumbel,
-                sequence: considered_visit_sequence(num_legal, config.num_simulations),
+                sequence: considered_visit_sequence(num_legal, sims[i]),
                 rng,
                 root_prior,
                 q_bounds: (f32::INFINITY, f32::NEG_INFINITY),
-                path: Vec::new(),
-                leaf: Leaf::Terminal,
-                evaluation: None,
+                pending: Vec::with_capacity(batches[i].min(sims[i])),
+                num_simulations: sims[i],
+                leaf_batch: batches[i],
+                done: 0,
             }
         })
         .collect();
 
-    for k in 0..config.num_simulations {
-        py.detach(|| exec.each(&mut searches, |s| s.select(k, &config)));
-        let to_expand: Vec<usize> =
-            (0..n).filter(|&i| matches!(searches[i].leaf, Leaf::Expand(_))).collect();
+    // Waves of up to leaf_batch simulations in every game still searching, their leaves
+    // evaluated in one call
+    while searches.iter().any(|s| s.done < s.num_simulations) {
+        py.detach(|| {
+            exec.each(&mut searches, |s| {
+                let wave = s.leaf_batch.min(s.num_simulations - s.done);
+                for j in 0..wave {
+                    s.select(s.done + j, &config);
+                }
+            })
+        });
+        let to_expand: Vec<(usize, usize)> = (0..n)
+            .flat_map(|i| (0..searches[i].pending.len()).map(move |j| (i, j)))
+            .filter(|&(i, j)| matches!(searches[i].pending[j].leaf, Leaf::Expand(_)))
+            .collect();
         let leaf_envs: Vec<&PacmanGym> = to_expand
             .iter()
-            .map(|&i| match &searches[i].leaf {
+            .map(|&(i, j)| match &searches[i].pending[j].leaf {
                 Leaf::Expand(env) => env,
                 _ => unreachable!(),
             })
             .collect();
         if !leaf_envs.is_empty() {
             let evaluations = evaluate(py, &evaluator, &leaf_envs, &obs_config, &exec)?;
-            for (&i, e) in to_expand.iter().zip(evaluations) {
-                searches[i].evaluation = Some(e);
+            for (&(i, j), e) in to_expand.iter().zip(evaluations) {
+                searches[i].pending[j].evaluation = Some(e);
             }
         }
-        py.detach(|| exec.each(&mut searches, |s| s.backprop(&config)));
+        py.detach(|| {
+            exec.each(&mut searches, |s| {
+                s.done += s.pending.len();
+                s.backprop(&config);
+            })
+        });
     }
 
     let mut actions = Array1::<u8>::zeros(n);
@@ -675,7 +757,7 @@ mod tests {
     }
 
     fn puct_config() -> GumbelConfig {
-        GumbelConfig::new(8, 0.99, 0.02, 50.0, 0.1, 0.0, 64, 1, true, 1.25, 19652.0, 10.0, 0.25, 1.0).unwrap()
+        GumbelConfig::new(8, 0.99, 0.02, 50.0, 0.1, 0.0, 64, 1, true, 1.25, 19652.0, 10.0, 0.25, 1.0, 1).unwrap()
     }
 
     #[test]
