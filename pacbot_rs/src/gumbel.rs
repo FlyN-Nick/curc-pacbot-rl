@@ -381,6 +381,10 @@ struct Search {
     q_bounds: (f32, f32),
     /// The wave's simulations, played down the tree but not yet backed up
     pending: Vec<Simulation>,
+    /// This game's simulations and simulations per wave, and how many it has run
+    num_simulations: usize,
+    leaf_batch: usize,
+    done: usize,
 }
 
 /// A simulation played down the tree: (node, action, scaled reward) per move, and the state reached
@@ -590,13 +594,15 @@ fn evaluate(
 }
 
 /// Searches every game in `envs` (left unchanged) with `config.num_simulations` simulations.
+/// `num_simulations` and `leaf_batch`, if given, set them per game instead (one entry per game),
+/// e.g. per speed as a time budget allows; the games still share each wave's network call.
 ///
 /// Returns (actions (B,) uint8: the action to play; policy (B, 5) float32: the improved policy
 /// (PUCT: the visit distribution), the policy target; value (B,) float32: the root's search value, in the network's units;
 /// network_value (B,) float32: the network's value of the root; q (B, 5) float32: the root's
 /// completed Q values, 0 for illegal actions).
 #[pyfunction]
-#[pyo3(signature = (envs, evaluator, config, obs_config, seed))]
+#[pyo3(signature = (envs, evaluator, config, obs_config, seed, num_simulations = None, leaf_batch = None))]
 #[allow(clippy::type_complexity)]
 pub fn gumbel_search<'py>(
     py: Python<'py>,
@@ -605,6 +611,8 @@ pub fn gumbel_search<'py>(
     config: GumbelConfig,
     obs_config: PacmanGymConfiguration,
     seed: u64,
+    num_simulations: Option<Vec<usize>>,
+    leaf_batch: Option<Vec<usize>>,
 ) -> PyResult<(
     Bound<'py, PyArray1<u8>>,
     Bound<'py, PyArray2<f32>>,
@@ -616,6 +624,15 @@ pub fn gumbel_search<'py>(
         return Err(PyValueError::new_err("gumbel_search was given a game that has ended"));
     }
     let n = envs.len();
+    let per_game = |given: Option<Vec<usize>>, default: usize, name: &str| -> PyResult<Vec<usize>> {
+        let values = given.unwrap_or_else(|| vec![default; n]);
+        if values.len() != n || values.iter().any(|&v| v < 1) {
+            return Err(PyValueError::new_err(format!("{name} needs one value of at least 1 per game")));
+        }
+        Ok(values)
+    };
+    let sims = per_game(num_simulations, config.num_simulations, "num_simulations")?;
+    let batches = per_game(leaf_batch, config.leaf_batch, "leaf_batch")?;
     let exec = Exec::new(config.threads)?;
     // Evaluate the roots
     let roots = evaluate(py, &evaluator, &envs.iter().collect::<Vec<_>>(), &obs_config, &exec)?;
@@ -631,7 +648,7 @@ pub fn gumbel_search<'py>(
                 -config.gumbel_scale * (-u.ln()).ln()
             });
             let num_legal = legal.iter().filter(|&&l| l).count();
-            let mut nodes = Vec::with_capacity(config.num_simulations + 1);
+            let mut nodes = Vec::with_capacity(sims[i] + 1);
             nodes.push(Node::new(legal, logits, value));
             let mut root_prior = nodes[0].prior();
             if config.puct && config.gumbel_scale > 0.0 && config.dirichlet_fraction > 0.0 && num_legal > 1 {
@@ -650,23 +667,26 @@ pub fn gumbel_search<'py>(
                 root_env: env,
                 nodes,
                 gumbel,
-                sequence: considered_visit_sequence(num_legal, config.num_simulations),
+                sequence: considered_visit_sequence(num_legal, sims[i]),
                 rng,
                 root_prior,
                 q_bounds: (f32::INFINITY, f32::NEG_INFINITY),
-                pending: Vec::with_capacity(config.leaf_batch.min(config.num_simulations)),
+                pending: Vec::with_capacity(batches[i].min(sims[i])),
+                num_simulations: sims[i],
+                leaf_batch: batches[i],
+                done: 0,
             }
         })
         .collect();
 
-    // Waves of up to leaf_batch simulations in every game, their leaves evaluated in one call
-    let mut k = 0;
-    while k < config.num_simulations {
-        let wave = config.leaf_batch.min(config.num_simulations - k);
+    // Waves of up to leaf_batch simulations in every game still searching, their leaves
+    // evaluated in one call
+    while searches.iter().any(|s| s.done < s.num_simulations) {
         py.detach(|| {
             exec.each(&mut searches, |s| {
+                let wave = s.leaf_batch.min(s.num_simulations - s.done);
                 for j in 0..wave {
-                    s.select(k + j, &config);
+                    s.select(s.done + j, &config);
                 }
             })
         });
@@ -687,8 +707,12 @@ pub fn gumbel_search<'py>(
                 searches[i].pending[j].evaluation = Some(e);
             }
         }
-        py.detach(|| exec.each(&mut searches, |s| s.backprop(&config)));
-        k += wave;
+        py.detach(|| {
+            exec.each(&mut searches, |s| {
+                s.done += s.pending.len();
+                s.backprop(&config);
+            })
+        });
     }
 
     let mut actions = Array1::<u8>::zeros(n);

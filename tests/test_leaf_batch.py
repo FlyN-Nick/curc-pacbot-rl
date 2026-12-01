@@ -136,5 +136,63 @@ class LeafBatchTests(unittest.TestCase):
                                                       search=batched, **kw), first)
 
 
+class PerGameBudgetTests(unittest.TestCase):
+    def test_per_game_values_equal_to_the_config_change_nothing(self):
+        envs = random_states(5, seed=31)
+        config = GumbelConfig(num_simulations=12, gumbel_scale=0.0, leaf_batch=2)
+        plain = gumbel_search(envs, pseudo_network, config, OBS_CONFIG, 4)
+        given = gumbel_search(envs, pseudo_network, config, OBS_CONFIG, 4, num_simulations=[12] * 5, leaf_batch=[2] * 5)
+        for x, y in zip(plain, given):
+            self.assertTrue(np.array_equal(x, y))
+
+    def test_each_game_searches_with_its_own_budget(self):
+        envs = random_states(3, seed=32)
+        config = GumbelConfig(num_simulations=99, gumbel_scale=0.0)
+        sims, batches = [8, 20, 3], [1, 4, 2]
+        actions, policy, *_ = gumbel_search(envs, pseudo_network, config, OBS_CONFIG, 6, num_simulations=sims, leaf_batch=batches)
+        # The first game (index 0, so the same random numbers) searches as it would alone
+        alone = gumbel_search(envs[:1], pseudo_network, GumbelConfig(num_simulations=8, gumbel_scale=0.0), OBS_CONFIG, 6)
+        self.assertEqual(actions[0], alone[0][0])
+        np.testing.assert_allclose(policy[0], alone[1][0], rtol=1e-4, atol=1e-6)  # (rounding differs by batch)
+        # Waves: as many as the slowest game needs (8 one at a time), each call at most 1 + 4 + 2 states
+        calls = []
+        gumbel_search(envs, counting(calls), config, OBS_CONFIG, 6, num_simulations=sims, leaf_batch=batches)
+        self.assertLessEqual(len(calls) - 1, 8)
+        self.assertTrue(all(n <= 7 for n in calls[1:]))
+        self.assertLessEqual(sum(calls[1:]), sum(sims))
+        for bad in (dict(num_simulations=[8, 8]), dict(num_simulations=[8, 0, 8]), dict(leaf_batch=[1, 1, 0])):
+            with self.assertRaises(ValueError):
+                gumbel_search(envs, uniform, config, OBS_CONFIG, 0, **bad)
+
+    def test_leaf_batch_rules(self):
+        self.assertEqual(alphazero.leaf_batch_for(100, 8), 8)
+        self.assertEqual(alphazero.leaf_batch_for(5, 8), 5)
+        self.assertEqual(alphazero.leaf_batch_for(100, None, 3), 3)
+        self.assertEqual([alphazero.leaf_batch_for(n, "waves:16") for n in (8, 40, 128, 512)], [1, 2, 8, 16])
+        for bad in (0, "waves:0"):
+            with self.assertRaises(ValueError):
+                alphazero.leaf_batch_for(64, bad)
+
+    def test_scoring_with_simulations_per_speed(self):
+        import torch
+        net = torch.nn.Module()
+
+        def play(**kw):
+            return alphazero.evaluate_games(net, torch.device("cpu"), utils.ENV_VERSION, utils.replay_buffer_obs_config(),
+                                            [6, 10], range(1, 3), search=GumbelConfig(num_simulations=8, gumbel_scale=0.0),
+                                            evaluator=pseudo_network, max_steps=30, **kw)
+
+        # The same simulations at every speed: exactly the plain evaluation
+        self.assertEqual(play(sims_by_speed={6: 8, 10: 8}), play())
+        with tempfile.TemporaryDirectory() as tmp:
+            log = os.path.join(tmp, "moves")
+            budgeted = play(sims_by_speed={6: 4, 10: 16}, leaf_batch_rule="waves:4", move_log=log)
+            header = open(log).readline()
+            self.assertIn('"sims_by_speed": {"10": 16, "6": 4}', header)
+            self.assertIn('"leaf_batch_rule": "waves:4"', header)
+            self.assertEqual(play(sims_by_speed={6: 4, 10: 16}, leaf_batch_rule="waves:4", move_log=log), budgeted)
+        self.assertEqual(len(budgeted), 4)
+
+
 if __name__ == "__main__":
     unittest.main()

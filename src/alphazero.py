@@ -285,7 +285,8 @@ def losses(net: torch.nn.Module, batch: Batch) -> tuple[torch.Tensor, torch.Tens
 def evaluate_games(net: torch.nn.Module, device: torch.device, env_version: int, obs_config,
                    speeds, seeds, search: GumbelConfig | None = None, max_steps: int | None = None,
                    search_seed: int = 0, evaluator=None, on_done=None, move_log: str | None = None,
-                   log_key: str = "", stall_end: int | None = None, cpu_tail: int = 0) -> list[dict]:
+                   log_key: str = "", stall_end: int | None = None, cpu_tail: int = 0,
+                   sims_by_speed: dict | None = None, leaf_batch_rule=None) -> list[dict]:
     """
     Plays one game per (speed, seed) from the normal start, all at once, until each loses a
     life, clears the board or reaches max_steps (10,000), or with utils.full_game() until it
@@ -314,6 +315,11 @@ def evaluate_games(net: torch.nn.Module, device: torch.device, env_version: int,
     `cpu_tail`: once that many games or fewer are still playing, the search evaluates on the CPU
     (a copy of the network) instead of the GPU, which is faster for a handful of games on a busy
     GPU. The games play the same way, up to the devices' rounding. 0 (the default) never switches.
+
+    `sims_by_speed` ({speed: simulations}) gives each game's search the simulations for its speed
+    instead of search.num_simulations, e.g. what a laptop can run in a move's time at that speed;
+    `leaf_batch_rule` (see leaf_batch_for) then sets each one's simulations per network call. The
+    games still share each wave's network call. Without them every game searches alike.
     """
     full = full_game()
     if max_steps is None:
@@ -328,7 +334,10 @@ def evaluate_games(net: torch.nn.Module, device: torch.device, env_version: int,
                           "state": game_progress_key(env), "quiet": 0, "longest_quiet": 0, "stall_start": None,
                           "stall_ended": False})
     if search is not None and evaluator is None:
-        evaluator = NetworkEvaluator(net, device, max_batch=len(games) * search.leaf_batch)
+        batch = search.leaf_batch
+        if sims_by_speed is not None:
+            batch = max(leaf_batch_for(sims_by_speed[s], leaf_batch_rule, search.leaf_batch) for s in speeds)
+        evaluator = NetworkEvaluator(net, device, max_batch=len(games) * batch)
     header = {
         "key": log_key, "env_version": env_version, "speeds": list(speeds), "seeds": list(seeds),
         "search": _search_repr(search), "search_seed": search_seed, "max_steps": max_steps, "full_game": full,
@@ -336,6 +345,9 @@ def evaluate_games(net: torch.nn.Module, device: torch.device, env_version: int,
         "temperature": getattr(evaluator, "temperature", None)}
     if stall_end is not None:  # (only when on, so logs made without it still match)
         header["stall_end"] = stall_end
+    if sims_by_speed is not None:
+        header["sims_by_speed"] = {str(s): int(sims_by_speed[s]) for s in speeds}
+        header["leaf_batch_rule"] = str(leaf_batch_rule if leaf_batch_rule is not None else search.leaf_batch)
     logged, log = _open_move_log(move_log, header)
     step = 0
     while True:
@@ -355,7 +367,13 @@ def evaluate_games(net: torch.nn.Module, device: torch.device, env_version: int,
             logits, _ = net(torch.from_numpy(obs).to(device))
             actions = logits.masked_fill(~legal, -torch.inf).argmax(dim=1).tolist()
         else:
-            actions = gumbel_search(envs, evaluator, search, obs_config, search_seed + step)[0].tolist()
+            if sims_by_speed is None:
+                actions = gumbel_search(envs, evaluator, search, obs_config, search_seed + step)[0].tolist()
+            else:
+                sims = [int(sims_by_speed[g["speed"]]) for g in live]
+                batches = [leaf_batch_for(n, leaf_batch_rule, search.leaf_batch) for n in sims]
+                actions = gumbel_search(envs, evaluator, search, obs_config, search_seed + step,
+                                        num_simulations=sims, leaf_batch=batches)[0].tolist()
         if log is not None and step >= len(logged):
             log.write(" ".join(str(int(a)) for a in actions) + "\n")
             log.flush()
@@ -383,6 +401,25 @@ def evaluate_games(net: torch.nn.Module, device: torch.device, env_version: int,
 
 
 STALL_FLAG = 1_000  # a quiet stretch this long (moves) is a stall
+
+
+def leaf_batch_for(sims: int, rule, default: int = 1) -> int:
+    """
+    Simulations per network call for a search of `sims` simulations: `rule` is a number (that
+    many, at most sims), "waves:W" (sims // W, between 1 and 16, so the search keeps at least W
+    waves: each wave can deepen the tree by only one node along any path), or None (`default`).
+    """
+    if rule is None:
+        rule = default
+    if isinstance(rule, str) and rule.startswith("waves:"):
+        waves = int(rule.split(":", 1)[1])
+        if waves < 1:
+            raise ValueError(f"leaf batch rule {rule!r}: waves must be at least 1")
+        return max(1, min(16, sims // waves))
+    batch = int(rule)
+    if batch < 1:
+        raise ValueError(f"leaf batch rule {rule!r}: at least 1")
+    return min(batch, sims)
 
 
 def game_progress_key(env: PacmanGym) -> tuple:
