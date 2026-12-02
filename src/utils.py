@@ -76,6 +76,31 @@ def latency_max() -> int:
     return int(os.environ.get(_LATENCY_MAX_ENV, "0"))
 
 
+# Two-regime robot stalls: with probability PACBOT_STALL_PROB per move, a move stalls for
+# PACBOT_STALL_MIN..=PACBOT_STALL_MAX extra ticks instead of 0..=latency_max. 0 (default): off.
+_STALL_PROB_ENV = "PACBOT_STALL_PROB"
+_STALL_MIN_ENV = "PACBOT_STALL_MIN"
+_STALL_MAX_ENV = "PACBOT_STALL_MAX"
+
+
+def set_stall_delay(prob: float, min_ticks: int, max_ticks: int) -> None:
+    if not 0.0 <= prob <= 1.0:
+        raise ValueError(f"stall_prob must be in [0, 1], got {prob}")
+    if min_ticks < 0 or max_ticks < min_ticks:
+        raise ValueError(f"need 0 <= stall_min <= stall_max, got {min_ticks}..={max_ticks}")
+    os.environ[_STALL_PROB_ENV] = str(prob)
+    os.environ[_STALL_MIN_ENV] = str(min_ticks)
+    os.environ[_STALL_MAX_ENV] = str(max_ticks)
+
+
+def stall_delay() -> tuple[float, int, int]:
+    return (
+        float(os.environ.get(_STALL_PROB_ENV, "0")),
+        int(os.environ.get(_STALL_MIN_ENV, "0")),
+        int(os.environ.get(_STALL_MAX_ENV, "0")),
+    )
+
+
 def parse_bool(text: str) -> bool:
     """An argparse type for true/false flags (bool("False") would be True)."""
     lowered = text.strip().lower()
@@ -156,6 +181,10 @@ def make_gym(config: "PacmanGymConfiguration", env_version: int, seed: int | Non
     env.ghost_next_obs = ghost_next_obs()
     env.full_game = full_game()
     env.latency_max = latency_max()
+    prob, s_min, s_max = stall_delay()
+    env.stall_prob = prob
+    env.stall_min = s_min
+    env.stall_max = s_max
     return env
 
 

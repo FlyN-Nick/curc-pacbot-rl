@@ -65,6 +65,11 @@ HYPERPARAMS = {
     "full_game": False,  # three lives and board after board, as in competition (utils.set_full_game)
     "speed_sampling": "uniform",  # or "equal_moves": each speed in about as many moves (speed_sampling.py)
     "max_speed": 14,  # games at 4..max_speed game ticks per move
+    "latency_max": 0,  # 0..N extra ticks on normal moves (0: off)
+    "stall_prob": 0.0,  # per-move probability of a longer robot stall (0.0: off)
+    "stall_min": 0,  # minimum extra ticks during a robot stall
+    "stall_max": 0,  # maximum extra ticks during a robot stall
+    "clean_game_proportion": 0.0,  # share of parallel training games with 0 latency/stalls
     # A self-play game this many moves without its score, lives or board changing is cut short
     # (its last moves' value targets bootstrap from the search, as at any other cut): a stalled
     # game would otherwise play on forever. 0: never.
@@ -111,6 +116,14 @@ def main() -> None:
         parser.error(f"--speed_sampling must be one of {utils.SPEED_SAMPLING_MODES}")
     if args.max_speed < utils.MIN_SPEED:
         parser.error(f"--max_speed must be at least {utils.MIN_SPEED}")
+    if args.latency_max < 0:
+        parser.error("--latency_max must be at least 0")
+    if not 0.0 <= args.stall_prob <= 1.0:
+        parser.error("--stall_prob must be in [0, 1]")
+    if args.stall_min < 0 or args.stall_max < args.stall_min:
+        parser.error("--stall_min and --stall_max must satisfy 0 <= stall_min <= stall_max")
+    if not 0.0 <= args.clean_game_proportion <= 1.0:
+        parser.error("--clean_game_proportion must be in [0, 1]")
 
     utils.set_single_model(True)
     obs_config = utils.replay_buffer_obs_config()
@@ -174,8 +187,25 @@ def main() -> None:
         # The normal start, or (random_start_proportion of games) a random one
         return training_configuration(speed, random_start=rng.random() < cfg.random_start_proportion)
 
+    has_delay = cfg.latency_max > 0 or (cfg.stall_prob > 0.0 and cfg.stall_max > 0)
+    clean_slots = round(cfg.num_games * cfg.clean_game_proportion) if has_delay else cfg.num_games
+
+    def apply_delay(env, delayed: bool) -> None:
+        if delayed:
+            env.latency_max = int(cfg.latency_max)
+            env.stall_prob = float(cfg.stall_prob)
+            env.stall_min = int(cfg.stall_min)
+            env.stall_max = int(cfg.stall_max)
+        else:
+            env.latency_max = 0
+            env.stall_prob = 0.0
+            env.stall_min = 0
+            env.stall_max = 0
+
     game_speeds = [speed_sampler.draw() for _ in range(cfg.num_games)]
     games = [make_gym(reset_config(speed), ENV_VERSION) for speed in game_speeds]
+    for i, env in enumerate(games):
+        apply_delay(env, has_delay and i >= clean_slots)
     game_moves = [0] * cfg.num_games
     game_progress = [game_progress_key(env) for env in games]  # (score, lives, board): quiet while unchanged
     game_quiet = [0] * cfg.num_games
@@ -208,6 +238,21 @@ def main() -> None:
             f"{prefix}_seconds": time.perf_counter() - start,
             **{f"{prefix}_speed{s}": float(np.mean(v)) for s, v in by_speed.items()},
         }
+        if has_delay:
+            prev_lat = utils.latency_max()
+            prev_stall = utils.stall_delay()
+            try:
+                utils.set_latency_max(int(cfg.latency_max))
+                utils.set_stall_delay(float(cfg.stall_prob), int(cfg.stall_min), int(cfg.stall_max))
+                d_results = evaluate_games(net, device, ENV_VERSION, obs_config, training_speeds(), seeds,
+                                           search=eval_search if with_search else None)
+            finally:
+                utils.set_latency_max(prev_lat)
+                utils.set_stall_delay(*prev_stall)
+            d_mean = float(np.mean([r["score"] for r in d_results]))
+            metrics[f"{prefix}_delay_mean_score"] = d_mean
+            metrics[f"{prefix}_delay_cleared"] = float(np.mean([r["cleared"] for r in d_results]))
+            metrics[f"{prefix}_mix_mean_score"] = 0.5 * (metrics[f"{prefix}_mean_score"] + d_mean)
         return metrics
 
     signal.signal(signal.SIGTERM, _request_exit)
@@ -298,13 +343,15 @@ def main() -> None:
                 episode_moves.clear()
             if moves % cfg.eval_every < cfg.num_games * 20:
                 metrics.update(evaluate(with_search=False))
-                if metrics["eval_mean_score"] > best:
-                    best = metrics["eval_mean_score"]
+                score = metrics.get("eval_mix_mean_score", metrics["eval_mean_score"])
+                if score > best:
+                    best = score
                     save("model-best.ckpt.pt")
             if moves % cfg.search_eval_every < cfg.num_games * 20:
                 metrics.update(evaluate(with_search=True))
-                if metrics["search_eval_mean_score"] > best_search:
-                    best_search = metrics["search_eval_mean_score"]
+                score = metrics.get("search_eval_mix_mean_score", metrics["search_eval_mean_score"])
+                if score > best_search:
+                    best_search = score
                     save("model-best-search.ckpt.pt")
             if moves % cfg.checkpoint_every < cfg.num_games * 20:
                 save("model-latest.ckpt.pt")
