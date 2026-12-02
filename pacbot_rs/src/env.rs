@@ -282,6 +282,19 @@ pub struct PacmanGym {
     /// the game draw a new one, so a search can't see the real game's coming delays.
     #[pyo3(get, set)]
     pub latency_seed: u64,
+
+    /// Two-regime stall delay: with per-move probability `stall_prob` (0.0, off by default), the
+    /// move stalls for a random `stall_min..=stall_max` extra ticks instead of `0..=latency_max`.
+    /// Kept across resets.
+    pub stall_prob: f64,
+
+    /// Minimum extra ticks for an occasional robot stall (see `stall_prob`). Kept across resets.
+    #[pyo3(get, set)]
+    pub stall_min: u32,
+
+    /// Maximum extra ticks for an occasional robot stall (see `stall_prob`). Kept across resets.
+    #[pyo3(get, set)]
+    pub stall_max: u32,
 }
 
 #[cfg(not(feature = "python"))]
@@ -311,6 +324,15 @@ pub struct PacmanGym {
 
     /// See the Python build's field of the same name.
     pub latency_seed: u64,
+
+    /// See the Python build's field of the same name.
+    pub stall_prob: f64,
+
+    /// See the Python build's field of the same name.
+    pub stall_min: u32,
+
+    /// See the Python build's field of the same name.
+    pub stall_max: u32,
 }
 
 fn modify_bit_u32(num: &mut u32, bit_idx: usize, bit_val: bool) {
@@ -369,6 +391,9 @@ impl PacmanGym {
             full_game: false,
             latency_max: 0,
             latency_seed: 0,
+            stall_prob: 0.0,
+            stall_min: 0,
+            stall_max: 0,
         };
         s.reset_with_seed(config, seed);
         s
@@ -762,13 +787,28 @@ impl PacmanGym {
         self.last_score = self.game_state.curr_score;
     }
 
-    /// This move's latency in game ticks (see `latency_max`); draws nothing when it is 0.
+    /// Whether any latency or stall distribution is active.
+    pub fn has_latency(&self) -> bool {
+        self.latency_max > 0 || (self.stall_prob > 0.0 && self.stall_max > 0)
+    }
+
+    /// This move's latency in game ticks (see `latency_max`, `stall_prob`); draws nothing when off.
     fn draw_latency(&mut self) -> u32 {
-        if self.latency_max == 0 {
+        if !self.has_latency() {
             return 0;
         }
         let mut rng = SmallRng::seed_from_u64(self.latency_seed);
-        let delay = rng.gen_range(0..=self.latency_max);
+        let delay = if self.stall_prob > 0.0
+            && self.stall_max > 0
+            && rng.gen_bool(self.stall_prob.clamp(0.0, 1.0))
+        {
+            let lo = self.stall_min.min(self.stall_max);
+            rng.gen_range(lo..=self.stall_max)
+        } else if self.latency_max > 0 {
+            rng.gen_range(0..=self.latency_max)
+        } else {
+            0
+        };
         self.latency_seed = rng.gen();
         delay
     }
@@ -1076,6 +1116,22 @@ impl PacmanGym {
     /// pellets, ghosts and fruit, death, clear, shaping. They add up to the step's reward.
     pub fn reward_parts(&self) -> [i32; NUM_REWARD_PARTS] {
         self.last_reward_parts
+    }
+
+    #[getter]
+    pub fn get_stall_prob(&self) -> f64 {
+        self.stall_prob
+    }
+
+    #[setter]
+    pub fn set_stall_prob(&mut self, prob: f64) -> PyResult<()> {
+        if !(0.0..=1.0).contains(&prob) {
+            return Err(PyValueError::new_err(format!(
+                "stall_prob must be in [0, 1], got {prob}"
+            )));
+        }
+        self.stall_prob = prob;
+        Ok(())
     }
 
     #[classattr]

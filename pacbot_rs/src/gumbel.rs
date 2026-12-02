@@ -482,7 +482,7 @@ impl Search {
     fn descend(&mut self, k: usize, config: &GumbelConfig) -> (Vec<(u32, usize, f32)>, Leaf) {
         let mut env = self.root_env.clone();
         env.game_state.seed = self.rng.gen();
-        if env.latency_max > 0 {
+        if env.has_latency() {
             // Its own delays, too; drawn only with latency on, so searches without it are unchanged
             env.latency_seed = self.rng.gen();
         }

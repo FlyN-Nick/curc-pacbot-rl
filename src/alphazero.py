@@ -29,7 +29,7 @@ import torch.nn.functional as F
 
 from pacbot_rs import GumbelConfig, PacmanGym, gumbel_search
 from replay_storage import ObsCodec
-from utils import NUM_ACTIONS, OBS_SHAPE, full_game, latency_max, make_gym, speed_configuration
+from utils import NUM_ACTIONS, OBS_SHAPE, full_game, latency_max, make_gym, speed_configuration, stall_delay
 
 
 # Search settings added after the first runs, with the values those runs used (Gumbel search)
@@ -345,6 +345,9 @@ def evaluate_games(net: torch.nn.Module, device: torch.device, env_version: int,
         "temperature": getattr(evaluator, "temperature", None)}
     if stall_end is not None:  # (only when on, so logs made without it still match)
         header["stall_end"] = stall_end
+    prob, s_min, s_max = stall_delay()
+    if prob > 0.0 and s_max > 0:  # (only when on, so existing logs stay unchanged)
+        header["stall_delay"] = [prob, s_min, s_max]
     if sims_by_speed is not None:
         header["sims_by_speed"] = {str(s): int(sims_by_speed[s]) for s in speeds}
         header["leaf_batch_rule"] = str(leaf_batch_rule if leaf_batch_rule is not None else search.leaf_batch)
