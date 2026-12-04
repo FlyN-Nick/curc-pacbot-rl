@@ -101,6 +101,42 @@ def stall_delay() -> tuple[float, int, int]:
     )
 
 
+# The delays the search assumes, when they differ from the game's: PACBOT_SEARCH_LATENCY_MAX=N, and
+# optionally PACBOT_SEARCH_STALL=PROB,MIN,MAX (stalls as in PACBOT_STALL_*). Unset (the default),
+# the search assumes the game's own delays (its copies of the game carry them), exactly as before.
+# Set, e.g. PACBOT_SEARCH_LATENCY_MAX=0 with PACBOT_LATENCY_MAX=8, it scores a bot whose search
+# assumes no delay while the robot is late, as a bot with no latency setting plays.
+_SEARCH_LATENCY_MAX_ENV = "PACBOT_SEARCH_LATENCY_MAX"
+_SEARCH_STALL_ENV = "PACBOT_SEARCH_STALL"
+
+
+def search_delay() -> tuple[int, float, int, int] | None:
+    """(latency_max, stall_prob, stall_min, stall_max) the search assumes, or None: the game's own."""
+    lat = os.environ.get(_SEARCH_LATENCY_MAX_ENV, "")
+    stall = os.environ.get(_SEARCH_STALL_ENV, "")
+    if lat == "" and stall == "":
+        return None
+    latency = int(lat or "0")
+    prob, s_min, s_max = (0.0, 0, 0)
+    if stall:
+        parts = stall.split(",")
+        if len(parts) != 3:
+            raise ValueError(f"{_SEARCH_STALL_ENV} must be PROB,MIN,MAX, got {stall!r}")
+        prob, s_min, s_max = float(parts[0]), int(parts[1]), int(parts[2])
+    return check_delay((latency, prob, s_min, s_max))
+
+
+def check_delay(delay) -> tuple[int, float, int, int]:
+    latency, prob, s_min, s_max = delay
+    if latency < 0:
+        raise ValueError(f"latency_max must be at least 0, got {latency}")
+    if not 0.0 <= prob <= 1.0:
+        raise ValueError(f"stall_prob must be in [0, 1], got {prob}")
+    if s_min < 0 or s_max < s_min:
+        raise ValueError(f"need 0 <= stall_min <= stall_max, got {s_min}..={s_max}")
+    return int(latency), float(prob), int(s_min), int(s_max)
+
+
 def parse_bool(text: str) -> bool:
     """An argparse type for true/false flags (bool("False") would be True)."""
     lowered = text.strip().lower()
