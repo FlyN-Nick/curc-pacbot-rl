@@ -17,6 +17,7 @@ Pieces of AlphaZero-style training (algorithms/train_alphazero.py) with Gumbel s
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import json
 import os
@@ -29,7 +30,7 @@ import torch.nn.functional as F
 
 from pacbot_rs import GumbelConfig, PacmanGym, gumbel_search
 from replay_storage import ObsCodec
-from utils import NUM_ACTIONS, OBS_SHAPE, full_game, latency_max, make_gym, speed_configuration, stall_delay
+from utils import NUM_ACTIONS, OBS_SHAPE, check_delay, full_game, latency_max, make_gym, speed_configuration, stall_delay
 
 
 # Search settings added after the first runs, with the values those runs used (Gumbel search)
@@ -286,7 +287,8 @@ def evaluate_games(net: torch.nn.Module, device: torch.device, env_version: int,
                    speeds, seeds, search: GumbelConfig | None = None, max_steps: int | None = None,
                    search_seed: int = 0, evaluator=None, on_done=None, move_log: str | None = None,
                    log_key: str = "", stall_end: int | None = None, cpu_tail: int = 0,
-                   sims_by_speed: dict | None = None, leaf_batch_rule=None) -> list[dict]:
+                   sims_by_speed: dict | None = None, leaf_batch_rule=None,
+                   search_delay: tuple | None = None) -> list[dict]:
     """
     Plays one game per (speed, seed) from the normal start, all at once, until each loses a
     life, clears the board or reaches max_steps (10,000), or with utils.full_game() until it
@@ -320,6 +322,11 @@ def evaluate_games(net: torch.nn.Module, device: torch.device, env_version: int,
     instead of search.num_simulations, e.g. what a laptop can run in a move's time at that speed;
     `leaf_batch_rule` (see leaf_batch_for) then sets each one's simulations per network call. The
     games still share each wave's network call. Without them every game searches alike.
+
+    `search_delay` ((latency_max, stall_prob, stall_min, stall_max), see utils.search_delay): the
+    delays the search assumes, in place of the game's own. The games themselves keep their delays;
+    only the search's copies of them change, e.g. (0, 0.0, 0, 0) for a bot whose search assumes
+    the robot moves on time. None (the default): the search assumes the game's, exactly as before.
     """
     full = full_game()
     if max_steps is None:
@@ -348,6 +355,9 @@ def evaluate_games(net: torch.nn.Module, device: torch.device, env_version: int,
     prob, s_min, s_max = stall_delay()
     if prob > 0.0 and s_max > 0:  # (only when on, so existing logs stay unchanged)
         header["stall_delay"] = [prob, s_min, s_max]
+    if search_delay is not None:  # (only when given, so existing logs stay unchanged)
+        search_delay = check_delay(search_delay)
+        header["search_delay"] = list(search_delay)
     if sims_by_speed is not None:
         header["sims_by_speed"] = {str(s): int(sims_by_speed[s]) for s in speeds}
         header["leaf_batch_rule"] = str(leaf_batch_rule if leaf_batch_rule is not None else search.leaf_batch)
@@ -370,13 +380,13 @@ def evaluate_games(net: torch.nn.Module, device: torch.device, env_version: int,
             logits, _ = net(torch.from_numpy(obs).to(device))
             actions = logits.masked_fill(~legal, -torch.inf).argmax(dim=1).tolist()
         else:
-            if sims_by_speed is None:
-                actions = gumbel_search(envs, evaluator, search, obs_config, search_seed + step)[0].tolist()
-            else:
+            kw = {}
+            if sims_by_speed is not None:
                 sims = [int(sims_by_speed[g["speed"]]) for g in live]
-                batches = [leaf_batch_for(n, leaf_batch_rule, search.leaf_batch) for n in sims]
-                actions = gumbel_search(envs, evaluator, search, obs_config, search_seed + step,
-                                        num_simulations=sims, leaf_batch=batches)[0].tolist()
+                kw = {"num_simulations": sims,
+                      "leaf_batch": [leaf_batch_for(n, leaf_batch_rule, search.leaf_batch) for n in sims]}
+            with _assumed_delay(envs, search_delay):
+                actions = gumbel_search(envs, evaluator, search, obs_config, search_seed + step, **kw)[0].tolist()
         if log is not None and step >= len(logged):
             log.write(" ".join(str(int(a)) for a in actions) + "\n")
             log.flush()
@@ -404,6 +414,26 @@ def evaluate_games(net: torch.nn.Module, device: torch.device, env_version: int,
 
 
 STALL_FLAG = 1_000  # a quiet stretch this long (moves) is a stall
+
+
+@contextlib.contextmanager
+def _assumed_delay(envs: list, delay: tuple | None):
+    """
+    Within it, the games carry `delay` (latency_max, stall_prob, stall_min, stall_max), so a search
+    of them (which plays copies of them) assumes it; afterwards each game's own is back. The games'
+    delay seeds aren't touched, so their coming delays are unchanged. None: nothing changes.
+    """
+    if delay is None:
+        yield
+        return
+    own = [(e.latency_max, e.stall_prob, e.stall_min, e.stall_max) for e in envs]
+    try:
+        for e in envs:
+            e.latency_max, e.stall_prob, e.stall_min, e.stall_max = delay
+        yield
+    finally:
+        for e, d in zip(envs, own):
+            e.latency_max, e.stall_prob, e.stall_min, e.stall_max = d
 
 
 def leaf_batch_for(sims: int, rule, default: int = 1) -> int:

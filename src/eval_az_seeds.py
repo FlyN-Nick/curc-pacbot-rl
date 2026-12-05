@@ -25,6 +25,10 @@ SIMS can instead name a budget (any non-number, e.g. CKPT:mac-graph-b8): its sim
 speed, and simulations per call, come from a JSON file, PACBOT_BUDGETS or else budgets.json in the
 checkpoints folder (the checkpoint's grandparent): {"NAME": {"sims": {"4": 105, ..., "14": 475},
 "leaf_batch": 8 or "waves:16"}}, e.g. what the competition laptop can run in a move's time.
+Delays: PACBOT_LATENCY_MAX and PACBOT_STALL_PROB/MIN/MAX make the robot's moves late (utils), and
+the search assumes the same delays. PACBOT_SEARCH_LATENCY_MAX=N (and PACBOT_SEARCH_STALL=PROB,MIN,MAX)
+make the search assume those instead, e.g. PACBOT_SEARCH_LATENCY_MAX=0 for a bot that doesn't
+expect its robot to be late. Unset (the default), scoring is exactly as before.
 """
 import csv, hashlib, json, os, sys, time
 import numpy as np, torch
@@ -38,6 +42,7 @@ torch.backends.cudnn.benchmark = True
 stall_end = int(os.environ.get("PACBOT_STALL_END", "2000")) or None
 cpu_tail = int(os.environ.get("PACBOT_CPU_TAIL", "16"))
 leaf_batch = int(os.environ.get("PACBOT_LEAF_BATCH", "1"))
+search_delay = utils.search_delay()
 lo, _, hi = sys.argv[1].partition("-")
 seeds = range(int(lo), int(hi) + 1) if hi else range(1, int(lo) + 1)
 with open(sys.argv[2], "w", newline="") as f:
@@ -46,6 +51,9 @@ with open(sys.argv[2], "w", newline="") as f:
                   "boards", "lives", "stalled", "longest_quiet", "stall_start", "stall_ended"])
     if utils.full_game():
         print("Full games: three lives, board after board", flush=True)
+    if search_delay is not None:
+        print(f"  the search assumes delays {search_delay} (latency_max, stall_prob, stall_min, stall_max); "
+              f"the games have latency_max {utils.latency_max()}, stalls {utils.stall_delay()}", flush=True)
     for k, spec in enumerate(sys.argv[3:]):
         path, sims, *temp = spec.split(":")
         ck = torch.load(path, map_location=device, weights_only=False)
@@ -96,7 +104,7 @@ with open(sys.argv[2], "w", newline="") as f:
         res = evaluate_games(net, device, utils.ENV_VERSION, obs_config, utils.training_speeds(), seeds, search=search,
                              evaluator=evaluator, on_done=write, move_log=move_log, log_key=key,
                              stall_end=stall_end, cpu_tail=cpu_tail, sims_by_speed=sims_by_speed,
-                             leaf_batch_rule=leaf_batch_rule)
+                             leaf_batch_rule=leaf_batch_rule, search_delay=search_delay)
         sc = np.array([r["score"] for r in res])
         by = lambda lo, hi: np.mean([r["score"] for r in res if lo <= r["speed"] <= hi])
         slow = f" 15-18 {by(15, 18):.0f}" if utils.max_speed() > 14 else ""
