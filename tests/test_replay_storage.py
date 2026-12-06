@@ -18,13 +18,14 @@ import utils
 from policies import EpsilonGreedy, MaxQPolicy
 from replay_storage import ObsCodec, ReplayStorage
 sys.path.insert(0, str(Path(__file__).parent))
+from seeding import USE_MPS, seed_for  # noqa: E402
 from test_replay_buffer_batching import FakeEnv, FakeQNet  # noqa: E402
 from utils import NUM_ACTIONS, OBS_SHAPE, PacmanGymConfiguration
 
 DEVICES = [torch.device("cpu")]
 if torch.cuda.is_available():
     DEVICES.append(torch.device("cuda"))
-if torch.backends.mps.is_available():  # Apple Silicon GPU
+if USE_MPS:  # Apple Silicon GPU (unless PACBOT_TEST_NO_MPS)
     DEVICES.append(torch.device("mps"))
 
 
@@ -41,7 +42,7 @@ def real_observations(games: int = 40, steps: int = 300) -> torch.Tensor:
     rng = random.Random(0)
     out = []
     for game in range(games):
-        env = PacmanGym(starts[game % len(starts)], seed=game)
+        env = PacmanGym(starts[game % len(starts)], seed=seed_for(game))
         env.ghost_next_obs = game % 3 == 2
         for step in range(steps):
             for config in (C({}), C({"obs_ignore_super_pellets": True})):

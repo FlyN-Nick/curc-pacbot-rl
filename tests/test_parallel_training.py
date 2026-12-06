@@ -12,6 +12,7 @@ import torch
 
 import models
 import parallel_training
+from seeding import USE_MPS
 from utils import NUM_ACTIONS, OBS_SHAPE
 
 CPU = torch.device("cpu")
@@ -107,7 +108,7 @@ class CudaActorReplayBufferTests(ActorReplayBufferTests):
     device = torch.device("cuda")
 
 
-@unittest.skipUnless(torch.backends.mps.is_available(), "needs an Apple Silicon GPU (MPS)")
+@unittest.skipUnless(USE_MPS, "needs an Apple Silicon GPU (MPS), and PACBOT_TEST_NO_MPS unset")
 class MpsActorReplayBufferTests(ActorReplayBufferTests):
     """The same, with the buffer on an Apple Silicon GPU."""
 

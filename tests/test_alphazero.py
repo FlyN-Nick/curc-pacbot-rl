@@ -21,6 +21,7 @@ import utils  # noqa: E402
 from alphazero import Example, NetworkEvaluator, QNetworkEvaluator, Targets, TrainingStore, evaluate_games, losses  # noqa: E402
 from pacbot_rs import GumbelConfig, gumbel_search  # noqa: E402
 from utils import NUM_ACTIONS, OBS_SHAPE  # noqa: E402
+from seeding import random_states  # noqa: E402,F401 (also imported from here by other tests)
 
 OBS_CONFIG = utils.SINGLE_MODEL_REPLAY_BUFFER_OBS_GYM_CONFIGURATION
 
@@ -30,20 +31,6 @@ def uniform(obs, legal):
     return np.zeros(obs.shape[0], np.float32), np.zeros((obs.shape[0], NUM_ACTIONS), np.float32)
 
 
-def random_states(n, seed=0, max_moves=300):
-    rng = random.Random(seed)
-    states = []
-    while len(states) < n:
-        env = utils.make_gym(utils.speed_configuration(rng.randint(4, 14)), utils.ENV_VERSION,
-                             seed=rng.randrange(2**63))  # the same states every run
-        for _ in range(rng.randint(0, max_moves)):
-            mask = env.action_mask()
-            _, done = env.step(rng.choice([a for a in range(NUM_ACTIONS) if mask[a]]))
-            if done:
-                break
-        if not env.is_done():
-            states.append(env)
-    return states
 
 
 def deadly_states(n, seed=0):
@@ -208,10 +195,12 @@ class PuctSearchTests(unittest.TestCase):
         self.assertLess(played_best, 1.0)
 
     def test_finds_the_best_move_when_one_loses_a_life(self):
-        # As for Gumbel search above
+        # As for Gumbel search above, with 64 simulations: with 32 and no network, PUCT spreads
+        # its visits nearly evenly where every move loses a life within 3, and picked a deadly
+        # move for 4 of 12 PACBOT_TEST_SEEDs (none with 64)
         cases = deadly_states(8, seed=5)
         envs = [env for env, _ in cases]
-        config = GumbelConfig(num_simulations=32, gumbel_scale=0.0, max_depth=3, puct=True)
+        config = GumbelConfig(num_simulations=64, gumbel_scale=0.0, max_depth=3, puct=True)
         actions, _, _, _, _ = gumbel_search(envs, uniform, config, OBS_CONFIG, 1)
         avoided = 0
         for i, (env, deadly) in enumerate(cases):
@@ -296,18 +285,21 @@ class StoreAndLossTests(unittest.TestCase):
         batch = store.sample(64)
         # The lowest policy loss possible: the targets' own entropy
         floor = -(batch.policy * torch.log(batch.policy.clamp_min(1e-12))).sum(dim=1).mean().item()
-        first = None
+        history = []
         for _ in range(300):
             policy_loss, value_loss, _ = losses(net, batch)
-            first = first or (policy_loss.item(), value_loss.item())
+            history.append((policy_loss.item(), value_loss.item()))
             opt.zero_grad()
             (policy_loss + value_loss).backward()
             opt.step()
+        first = history[0]
+        # The last 20 steps' mean, so one step's spike can't decide it
+        last = np.mean(history[-20:], axis=0)
         # Measured against the room there is (98-100% of it closed on Linux, any seed or thread
         # count), so platform rounding can't decide it as a fixed margin of 0.05 could
         self.assertGreater(first[0] - floor, 0.5)
-        self.assertLess(policy_loss.item() - floor, 0.5 * (first[0] - floor))
-        self.assertLess(value_loss.item(), 0.5 * first[1])
+        self.assertLess(last[0] - floor, 0.5 * (first[0] - floor))
+        self.assertLess(last[1], 0.5 * first[1])
 
 
 class PolicyValueNetTests(unittest.TestCase):

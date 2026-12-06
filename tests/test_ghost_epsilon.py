@@ -15,6 +15,7 @@ import replay_buffer
 import utils
 from pacbot_rs import PacmanGym, PacmanGymConfiguration
 from policies import EpsilonGreedy, ghost_aware_epsilons
+from seeding import seed_for
 from utils import NUM_ACTIONS
 
 H, W = 28, 31  # observation layout: [channel, col, 31 - row - 1]
@@ -54,7 +55,7 @@ def shares_a_square(obs) -> bool:
 
 class DistanceTests(unittest.TestCase):
     def test_matches_a_search_over_the_maze(self):
-        rng = random.Random(0)
+        rng = random.Random(seed_for(0))
         C = PacmanGymConfiguration
         configs = [C({}), C({"random_start": True, "randomize_ghosts": True})]
         checked = frightened_seen = 0

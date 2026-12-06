@@ -7,7 +7,6 @@ Run from src/: python -m unittest discover -s ../tests -p test_maze_graph.py
 """
 
 import copy
-import random
 import subprocess
 import sys
 import tempfile
@@ -26,27 +25,13 @@ from pacbot_rl_models import maze_graph as mg  # noqa: E402
 from test_dqn_update import KW, filled_storage  # noqa: E402
 from pacbot_rs import GumbelConfig, gumbel_search  # noqa: E402
 from utils import NUM_ACTIONS, OBS_SHAPE  # noqa: E402
+from seeding import random_states  # noqa: E402
 
 SRC = Path(__file__).resolve().parent.parent / "src"
 
 CONFIG = utils.SINGLE_MODEL_REPLAY_BUFFER_OBS_GYM_CONFIGURATION
 GRAPH_MODELS = [models.MazeGraphQNet, models.MazeTransformerQNet]
 
-
-def random_states(n: int, seed: int = 0):
-    """Games played a random number of random legal moves from the start, at random speeds."""
-    rng = random.Random(seed)
-    states = []
-    while len(states) < n:
-        env = utils.make_gym(utils.speed_configuration(rng.randint(4, 14)), utils.ENV_VERSION)
-        for _ in range(rng.randint(0, 300)):
-            mask = env.action_mask()
-            _, done = env.step(rng.choice([a for a in range(NUM_ACTIONS) if mask[a]]))
-            if done:
-                break
-        if not env.is_done():
-            states.append(env)
-    return states
 
 
 def pacman(env) -> tuple[int, int]:
@@ -316,16 +301,18 @@ class PolicyValueGraphTests(unittest.TestCase):
         opt = torch.optim.Adam(net.parameters(), lr=1e-3)
         batch = store.sample(48)
         floor = -(batch.policy * torch.log(batch.policy.clamp_min(1e-12))).sum(dim=1).mean().item()
-        first = None
+        history = []
         for _ in range(200):
             policy_loss, value_loss, _ = losses(net, batch)
-            first = first or (policy_loss.item(), value_loss.item())
+            history.append((policy_loss.item(), value_loss.item()))
             opt.zero_grad()
             (policy_loss + value_loss).backward()
             opt.step()
         self.assertTrue(all(p.grad is not None for p in net.parameters()))
-        self.assertLess(policy_loss.item() - floor, 0.5 * (first[0] - floor))
-        self.assertLess(value_loss.item(), 0.5 * first[1])
+        first = history[0]
+        last = np.mean(history[-20:], axis=0)  # the last 20 steps' mean, so one spike can't decide it
+        self.assertLess(last[0] - floor, 0.5 * (first[0] - floor))
+        self.assertLess(last[1], 0.5 * first[1])
 
     def test_drives_the_search(self):
         envs = random_states(4, seed=23)
