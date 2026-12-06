@@ -42,7 +42,7 @@ from alphazero import (SEARCH_DEFAULTS, SEARCH_RULES, NetworkEvaluator, Targets,
                        losses, puct_temperature, search_config)
 from pacbot_rs import gumbel_search
 from speed_sampling import SpeedSampler
-from utils import ENV_VERSION, NUM_ACTIONS, OBS_SHAPE, make_gym, reset_env, training_configuration, training_speeds
+from utils import ENV_VERSION, NUM_ACTIONS, make_gym, reset_env, training_configuration, training_speeds
 
 HYPERPARAMS = {
     "model": "PVNetV2",
@@ -70,6 +70,9 @@ HYPERPARAMS = {
     "stall_min": 0,  # minimum extra ticks during a robot stall
     "stall_max": 0,  # maximum extra ticks during a robot stall
     "clean_game_proportion": 0.0,  # share of parallel training games with 0 latency/stalls
+    # The network also sees each game's latency_max, as an 18th observation channel
+    # (utils.set_latency_obs), so it can tell how late its moves land. Off: the 17 channels.
+    "latency_obs": False,
     # A self-play game this many moves without its score, lives or board changing is cut short
     # (its last moves' value targets bootstrap from the search, as at any other cut): a stalled
     # game would otherwise play on forever. 0: never.
@@ -126,7 +129,6 @@ def main() -> None:
         parser.error("--clean_game_proportion must be in [0, 1]")
 
     utils.set_single_model(True)
-    obs_config = utils.replay_buffer_obs_config()
     device = utils.select_device(args.device)
     seed = args.seed if args.seed is not None else random.randrange(2**31)
     rng = random.Random(seed)
@@ -149,10 +151,12 @@ def main() -> None:
     utils.set_speed_sampling(cfg.speed_sampling)
     utils.set_max_speed(cfg.max_speed)
     utils.set_full_game(cfg.full_game)
+    utils.set_latency_obs(bool(cfg.latency_obs))
+    obs_config = utils.replay_buffer_obs_config()
     checkpoint_dir = Path(args.checkpoint_dir)
     checkpoint_dir.mkdir(parents=True, exist_ok=True)
 
-    net = getattr(models, cfg.model)(OBS_SHAPE, NUM_ACTIONS).to(device)
+    net = getattr(models, cfg.model)(utils.obs_shape(), NUM_ACTIONS).to(device)
     if device.type == "cuda":
         # As in DQN training: cuDNN picks the fastest convolutions for each (fixed) batch
         # shape, and channels-last suits its kernels
@@ -219,7 +223,7 @@ def main() -> None:
         state = {"state_dict": net.state_dict(), "optimizer": optimizer.state_dict(), "config": dict(cfg),
                  "step": step, "moves": step * cfg.num_games, "best": best, "best_search": best_search,
                  "wandb_id": run.id if run else None, "env_version": ENV_VERSION, "single_model": True,
-                 "full_game": bool(cfg.full_game)}
+                 "full_game": bool(cfg.full_game), "latency_obs": bool(cfg.latency_obs)}
         tmp = checkpoint_dir / f".{name}.tmp"
         torch.save(state, tmp)
         os.replace(tmp, checkpoint_dir / name)

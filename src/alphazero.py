@@ -30,7 +30,7 @@ import torch.nn.functional as F
 
 from pacbot_rs import GumbelConfig, PacmanGym, gumbel_search
 from replay_storage import ObsCodec
-from utils import NUM_ACTIONS, OBS_SHAPE, check_delay, full_game, latency_max, make_gym, speed_configuration, stall_delay
+from utils import NUM_ACTIONS, check_delay, latency_obs, obs_shape, full_game, latency_max, make_gym, speed_configuration, stall_delay
 
 
 # Search settings added after the first runs, with the values those runs used (Gumbel search)
@@ -103,7 +103,7 @@ class NetworkEvaluator:
 
     @torch.inference_mode()
     def _capture(self, max_batch: int) -> None:
-        self._input = torch.zeros((max_batch, *OBS_SHAPE), device=self.device).contiguous(
+        self._input = torch.zeros((max_batch, *obs_shape()), device=self.device).contiguous(
             memory_format=torch.channels_last)
         side = torch.cuda.Stream(self.device)
         side.wait_stream(torch.cuda.current_stream(self.device))
@@ -223,12 +223,12 @@ class TrainingStore:
     def __init__(self, capacity: int, device: torch.device) -> None:
         self.capacity = capacity
         self.device = device
-        self.codec = ObsCodec(device)
+        self.codec = ObsCodec(device, latency=latency_obs())
         self._plain_obs = device.type == "mps"
         if self._plain_obs:
-            self._obs_stores = (torch.zeros((capacity, *OBS_SHAPE), dtype=torch.float32, device=device),)
+            self._obs_stores = (torch.zeros((capacity, *obs_shape()), dtype=torch.float32, device=device),)
         else:
-            self._obs_stores = ObsCodec.stores(capacity, device)
+            self._obs_stores = ObsCodec.stores(capacity, device, latency=latency_obs())
         self._legal = torch.zeros((capacity, NUM_ACTIONS), dtype=torch.bool, device=device)
         self._policy = torch.zeros((capacity, NUM_ACTIONS), dtype=torch.float32, device=device)
         self._value = torch.zeros(capacity, dtype=torch.float32, device=device)

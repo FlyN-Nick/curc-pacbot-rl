@@ -62,6 +62,13 @@ pub struct PacmanGymConfiguration {
     /// Note: regular pellets may still appear
     #[pyo3(get, set)]
     pub obs_ignore_super_pellets: bool,
+    /// If true, the observation has an 18th channel (17): the game's `latency_max` (how late
+    /// the robot carries out moves, in game ticks) over the ghosts' update period, as channel 15
+    /// gives the speed, so a network can tell how late its moves land.
+    ///
+    /// - Default false: the 17 channels, exactly as before
+    #[pyo3(get, set)]
+    pub obs_latency: bool,
 }
 
 #[cfg(not(feature = "python"))]
@@ -103,6 +110,8 @@ pub struct PacmanGymConfiguration {
     ///
     /// Note: regular pellets may still appear
     pub obs_ignore_super_pellets: bool,
+    /// See the Python build's field of the same name.
+    pub obs_latency: bool,
 }
 
 impl Default for PacmanGymConfiguration {
@@ -118,6 +127,7 @@ impl Default for PacmanGymConfiguration {
 
             obs_ignore_regular_pellets: false,
             obs_ignore_super_pellets: false,
+            obs_latency: false,
         }
     }
 }
@@ -134,6 +144,12 @@ impl PacmanGymConfiguration {
 }
 
 pub const OBS_SHAPE: (usize, usize, usize) = (17, 28, 31);
+
+/// The observation's shape under `config`: [`OBS_SHAPE`], with one more channel with
+/// `obs_latency`.
+pub fn obs_shape(config: &PacmanGymConfiguration) -> (usize, usize, usize) {
+    (OBS_SHAPE.0 + usize::from(config.obs_latency), OBS_SHAPE.1, OBS_SHAPE.2)
+}
 
 pub const TICKS_PER_UPDATE: u32 = 12;
 /// How many ticks the game should move every step normally. Ghosts move every 12 ticks.
@@ -830,7 +846,7 @@ impl PacmanGym {
     /// Returns an observation array/tensor constructed from the game state.
     pub fn obs(&self, config: &PacmanGymConfiguration) -> Array3<f32> {
         let game_state = &self.game_state;
-        let mut obs_array = Array::zeros(OBS_SHAPE);
+        let mut obs_array = Array::zeros(obs_shape(config));
         let (mut wall, mut reward, mut pacman, mut ghost, mut last_ghost, mut state) = obs_array
             .multi_slice_mut((
                 s![0, .., ..],
@@ -930,6 +946,12 @@ impl PacmanGym {
                     obs_array[(16, col, obs_row)] = 1.;
                 }
             }
+        }
+
+        if config.obs_latency {
+            obs_array
+                .slice_mut(s![17, .., ..])
+                .fill(self.latency_max as f32 / game_state.get_update_period() as f32);
         }
 
         obs_array

@@ -48,7 +48,7 @@ use rand::rngs::SmallRng;
 use rand_distr::{Dirichlet, Distribution};
 use rayon::prelude::*;
 
-use crate::env::{Action, PacmanGym, PacmanGymConfiguration, OBS_SHAPE};
+use crate::env::{obs_shape, Action, PacmanGym, PacmanGymConfiguration};
 
 const A: usize = 5;
 const NONE: u32 = u32::MAX;
@@ -564,7 +564,7 @@ fn evaluate(
     exec: &Exec,
 ) -> PyResult<Evaluation> {
     let n = envs.len();
-    let (c, h, w) = OBS_SHAPE;
+    let (c, h, w) = obs_shape(obs_config);
     let mut obs = Array4::<f32>::zeros((n, c, h, w));
     let mut legal = Array2::<bool>::from_elem((n, A), false);
     py.detach(|| {

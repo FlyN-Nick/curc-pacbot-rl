@@ -58,7 +58,10 @@ with open(sys.argv[2], "w", newline="") as f:
         path, sims, *temp = spec.split(":")
         ck = torch.load(path, map_location=device, weights_only=False)
         cfg = ck["config"]
-        net = getattr(models, cfg["model"])(utils.OBS_SHAPE, utils.NUM_ACTIONS).to(device)
+        # A network that takes the lag channel sees each game's latency_max (utils.set_latency_obs)
+        utils.set_latency_obs(utils.checkpoint_latency_obs(ck))
+        obs_config = utils.replay_buffer_obs_config()
+        net = getattr(models, cfg["model"])(utils.obs_shape(), utils.NUM_ACTIONS).to(device)
         net.load_state_dict(ck["state_dict"]); net = net.to(memory_format=torch.channels_last).eval()
         alphazero = models.is_policy_value(net)  # AlphaZero or PPO; otherwise a DQN
         temperature = float(temp[0]) if temp else 0.1
