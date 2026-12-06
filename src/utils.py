@@ -190,6 +190,33 @@ def speed_sampling() -> str:
     return os.environ.get(_SPEED_SAMPLING_ENV, "uniform")
 
 
+# The lag-level observation channel (PacmanGymConfiguration obs_latency): an 18th channel with
+# each game's latency_max over the ghosts' update period, so a network can tell how late its
+# moves land. Kept in the environment like the other modes; off (the default), observations
+# have their 17 channels, exactly as before.
+_LATENCY_OBS_ENV = "PACBOT_LATENCY_OBS"
+
+
+def set_latency_obs(enabled: bool) -> None:
+    os.environ[_LATENCY_OBS_ENV] = "1" if enabled else "0"
+
+
+def latency_obs() -> bool:
+    return os.environ.get(_LATENCY_OBS_ENV) == "1"
+
+
+def obs_shape() -> tuple[int, int, int]:
+    """The observation's shape: OBS_SHAPE, with the lag channel (latency_obs) one more channel."""
+    return (OBS_SHAPE[0] + 1, *OBS_SHAPE[1:]) if latency_obs() else OBS_SHAPE
+
+
+def checkpoint_latency_obs(loaded) -> bool:
+    """Whether a checkpoint's network takes the lag channel (False for checkpoints from before it)."""
+    if not isinstance(loaded, dict):
+        return False
+    return bool(loaded.get("latency_obs", (loaded.get("config") or {}).get("latency_obs", False)))
+
+
 def checkpoint_ghost_next_obs(loaded) -> bool:
     """Whether a loaded checkpoint was trained with ghost-next observations."""
     return isinstance(loaded, dict) and bool(loaded.get("ghost_next_obs", False))
@@ -269,6 +296,9 @@ def random_start_configuration(random_pellet_removal: bool = False) -> PacmanGym
         "random_start": True, "random_ticks": True, "random_pellet_removal": random_pellet_removal,
     })
 def replay_buffer_obs_config() -> PacmanGymConfiguration:
+    if latency_obs():
+        return PacmanGymConfiguration({"random_start": False, "random_ticks": True, "obs_latency": True,
+                                       "obs_ignore_super_pellets": not single_model()})
     return SINGLE_MODEL_REPLAY_BUFFER_OBS_GYM_CONFIGURATION if single_model() else REPLAY_BUFFER_OBS_GYM_CONFIGURATION
 def replay_buffer_action_mask(env: PacmanGym) -> list[bool]:
     return env.action_mask() if single_model() else env.purgatory_action_mask()

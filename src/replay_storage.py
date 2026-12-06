@@ -30,8 +30,9 @@ _CELLS = _H * _W
 #          duration, the same for every ghost (the game frightens all ghosts at once and counts
 #          their fright steps down together; the mode timer is the game's)
 #   15     Pacman's speed: one value for the whole board
+#   17     with obs_latency (an 18th channel), the game's latency: one value for the whole board
 #   others 0/1
-_VALUE_CHANNEL, _SPEED_CHANNEL = 1, 15
+_VALUE_CHANNEL, _SPEED_CHANNEL, _LATENCY_CHANNEL = 1, 15, 17
 _TIMER_CHANNELS = [12, 13, 14]
 _TIMER_SCALES = [180.0, 180.0, 40.0]  # GameMode::CHASE.duration(), GHOST_FRIGHT_STEPS
 _BIT_CHANNELS = [c for c in range(_CHANNELS) if c not in (_VALUE_CHANNEL, _SPEED_CHANNEL, *_TIMER_CHANNELS)]
@@ -69,14 +70,17 @@ class ObsCodec:
     Encodes observations into about 15% of their float32 size and decodes them exactly: the 0/1
     channels as bits, channel 1 as an index into square_values(), each timer channel as where it
     is nonzero (bits) and its value (a byte of steps, decoded with the same float32 division the
-    environment uses), and the speed as one float. Decoding is checked on everything encoded,
+    environment uses), and the speed as one float (and with `latency`, the 18th channel's
+    latency as another, after the parts it has without). Decoding is checked on everything encoded,
     and mismatches are counted (read with mismatches(); the check makes the CPU wait for
     nothing). CUDA divides with exact IEEE rounding, so it divides directly; other devices may
     divide less exactly, so they look the timer bytes up in a table computed on the CPU.
     """
 
-    def __init__(self, device: torch.device) -> None:
+    def __init__(self, device: torch.device, latency: bool = False) -> None:
         self.device = device
+        self.latency = latency
+        self._shape = (_CHANNELS + 1, _H, _W) if latency else OBS_SHAPE
         self._bit_channels = torch.tensor(_BIT_CHANNELS, device=device)
         self._timer_channels = torch.tensor(_TIMER_CHANNELS, device=device)
         self._timer_scales = torch.tensor(_TIMER_SCALES, dtype=torch.float32, device=device).view(1, -1)
@@ -110,10 +114,12 @@ class ObsCodec:
         values = obs[:, _VALUE_CHANNEL]
         index = torch.searchsorted(self._values, values.contiguous()).clamp(max=len(self._values) - 1)
         encoded = (packed, steps, index.to(torch.uint8), obs[:, _SPEED_CHANNEL, 0, 0].clone())
+        if self.latency:
+            encoded += (obs[:, _LATENCY_CHANNEL, 0, 0].clone(),)
         self._mismatches += (self.decode(*encoded) != obs).sum()
         return encoded
 
-    def decode(self, packed, steps, index, speed) -> torch.Tensor:
+    def decode(self, packed, steps, index, speed, latency=None) -> torch.Tensor:
         n = packed.shape[0]
         planes = self._unpack(packed).to(torch.float32)
         if self._divide:
@@ -121,12 +127,14 @@ class ObsCodec:
         else:
             timer_values = self._timer_tables[self._timer_rows, steps.long()]
         bits = len(_BIT_CHANNELS)
-        obs = torch.empty((n, *OBS_SHAPE), dtype=torch.float32, device=packed.device)
+        obs = torch.empty((n, *self._shape), dtype=torch.float32, device=packed.device)
         # index_copy_ with a device index (not a Python list), so this can run in a CUDA graph
         obs.index_copy_(1, self._bit_channels, planes[:, :bits])
         obs.index_copy_(1, self._timer_channels, planes[:, bits:] * timer_values.view(n, -1, 1, 1))
         obs[:, _VALUE_CHANNEL] = self._values[index.long()]
         obs[:, _SPEED_CHANNEL] = speed.view(n, 1, 1)
+        if self.latency:
+            obs[:, _LATENCY_CHANNEL] = latency.view(n, 1, 1)
         return obs
 
     def mismatches(self) -> int:
@@ -134,14 +142,14 @@ class ObsCodec:
         return int(self._mismatches.item())
 
     @staticmethod
-    def stores(rows: int, device: torch.device) -> tuple[torch.Tensor, ...]:
+    def stores(rows: int, device: torch.device, latency: bool = False) -> tuple[torch.Tensor, ...]:
         """Empty storage for `rows` encoded observations (the parts encode() returns)."""
         return (
             torch.zeros((rows, _PACKED_BYTES), dtype=torch.uint8, device=device),
             torch.zeros((rows, len(_TIMER_CHANNELS)), dtype=torch.uint8, device=device),
             torch.zeros((rows, _H, _W), dtype=torch.uint8, device=device),
             torch.zeros(rows, dtype=torch.float32, device=device),
-        )
+        ) + ((torch.zeros(rows, dtype=torch.float32, device=device),) if latency else ())
 
     @staticmethod
     def bytes_per_obs() -> int:

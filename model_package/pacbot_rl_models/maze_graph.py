@@ -60,6 +60,8 @@ NODE_CHANNELS = (1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 16)
 GHOST_CHANNELS = (4, 5, 6, 7, 8, 9, 10, 11)
 TIMER_CHANNELS = (12, 13, 14)
 SPEED_CHANNEL = 15
+# With an 18th channel (pacbot_rs obs_latency), the game's latency: one more whole-board feature
+LATENCY_CHANNEL = 17
 NUM_NODE_FEATURES = len(NODE_CHANNELS)
 NUM_GLOBAL_FEATURES = len(GHOST_CHANNELS) + len(TIMER_CHANNELS) + 1
 
@@ -105,8 +107,9 @@ class MazeReader(nn.Module):
     NUM_NODE_FEATURES), whole-board features (B, NUM_GLOBAL_FEATURES), Pacman's node (B,)).
     """
 
-    def __init__(self) -> None:
+    def __init__(self, latency: bool = False) -> None:
         super().__init__()
+        self.latency = latency  # read the 18th channel (the game's latency) as a whole-board feature
         self.register_buffer("flat_index", obs_flat_indices(), persistent=False)
         self.register_buffer("node_channels", torch.tensor(NODE_CHANNELS), persistent=False)
         self.register_buffer("ghost_channels", torch.tensor(GHOST_CHANNELS), persistent=False)
@@ -120,7 +123,10 @@ class MazeReader(nn.Module):
                             - at_nodes.index_select(1, self.ghost_channels).sum(2))
         timers = flat.index_select(1, self.timer_channels).amax(2)
         speed = flat[:, SPEED_CHANNEL, :1]
-        whole = torch.cat([ghosts_off_graph, timers, speed], dim=1)
+        parts = [ghosts_off_graph, timers, speed]
+        if self.latency:
+            parts.append(flat[:, LATENCY_CHANNEL, :1])
+        whole = torch.cat(parts, dim=1)
         pacman = at_nodes[:, 3].argmax(dim=1)
         return nodes, whole, pacman
 
@@ -160,9 +166,9 @@ class MoveHead(nn.Module):
 class WholeBoard(nn.Module):
     """The whole-board features as a dim-sized vector."""
 
-    def __init__(self, dim: int) -> None:
+    def __init__(self, dim: int, extra: int = 0) -> None:
         super().__init__()
-        self.proj = nn.Sequential(nn.Linear(NUM_GLOBAL_FEATURES, dim), nn.SiLU(), nn.Linear(dim, dim))
+        self.proj = nn.Sequential(nn.Linear(NUM_GLOBAL_FEATURES + extra, dim), nn.SiLU(), nn.Linear(dim, dim))
 
     def forward(self, whole: torch.Tensor) -> torch.Tensor:
         return self.proj(whole)
@@ -185,10 +191,12 @@ class MazeGraphQNet(nn.Module):
     def __init__(self, obs_shape: torch.Size, action_count: int) -> None:
         super().__init__()
         dim = self.DIM
-        self.reader = MazeReader()
+        # An 18th observation channel (the game's latency) is read as one more whole-board feature
+        latency = obs_shape[0] > LATENCY_CHANNEL
+        self.reader = MazeReader(latency)
         self.node_in = nn.Linear(NUM_NODE_FEATURES, dim)
         self.position = nn.Parameter(torch.randn(NUM_NODES, dim) * 0.1)
-        self.whole = WholeBoard(dim)
+        self.whole = WholeBoard(dim, int(latency))
         dist = distances()
         # Row-normalized "within radius" matrices, one per layer. A radius at least the maze's
         # diameter takes in every node: that layer's mean is the plain mean over the nodes.
