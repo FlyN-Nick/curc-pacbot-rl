@@ -92,6 +92,10 @@ if __name__ == "__main__":
 
     parser = ArgumentParser()
     parser.add_argument("--eval", metavar="CHECKPOINT", default=None)
+    parser.add_argument(
+        "--playback-tick-rate", type=float, default=24,
+        help="Simulated game ticks per second in the terminal viewer (default: 24)",
+    )
     parser.add_argument("--finetune", metavar="CHECKPOINT", default=None)
     parser.add_argument("--no-wandb", action="store_true")
     parser.add_argument("--no-eval", action="store_true")
@@ -154,6 +158,8 @@ if __name__ == "__main__":
             help="Default: %(default)s",
         )
     args = parser.parse_args()
+    if not math.isfinite(args.playback_tick_rate) or args.playback_tick_rate <= 0:
+        parser.error("--playback-tick-rate must be a finite number greater than zero")
     # Before any actor or evaluation process starts, so they inherit it (--eval uses the checkpoint's)
     set_single_model(args.single_model)
     set_ghost_next_obs(args.ghost_next_obs)
@@ -725,30 +731,38 @@ def _train(replay_buffer, evaluator, actors: bool):
 
 
 @torch.no_grad()
-def visualize_agent():
+def visualize_agent(ticks_per_second: float):
     gym = make_gym(DETERMINISTIC_START_CONFIGURATION, visualize_env_version)
 
     q_net.eval()
     policy = MaxQPolicy(q_net)
+    seconds_per_move = gym.ticks_per_step / ticks_per_second
 
-    print()
-    print(f"Step 0")
-    gym.print_game_state()
-    print()
+    terminal = sys.stdout.isatty() and os.environ.get("TERM") != "dumb"
+    try:
+        if terminal:
+            print("\033[?25l\033[2J", end="", flush=True)
+        reward = 0
+        done = False
+        for step_num in itertools.count():
+            frame_started = time.monotonic()
+            heading = f"Step {step_num} | Reward: {reward}"
+            if terminal:
+                heading = f"\033[H{heading}\033[K"
+            print(heading, flush=True)
+            gym.print_game_state()
+            if terminal:
+                print("\033[J", end="", flush=True)
+            else:
+                print()
 
-    for step_num in itertools.count(1):
-        time.sleep(0.1)
-
-        reward, done = step_env_once(gym, policy, device)
-        print("reward:", reward)
-
-        print()
-        print(f"Step {step_num}")
-        gym.print_game_state()
-        print()
-
-        if done:
-            break
+            if done:
+                break
+            reward, done = step_env_once(gym, policy, device)
+            time.sleep(max(0.0, seconds_per_move - (time.monotonic() - frame_started)))
+    finally:
+        if terminal:
+            print("\033[?25h", end="", flush=True)
 
 
 if __name__ == "__main__":
@@ -788,8 +802,8 @@ if __name__ == "__main__":
     # The episode viewer waits for Enter, so only at a terminal (not under the launcher or nohup)
     if not args.no_eval and sys.stdin.isatty():
         while True:
-            visualize_agent()
             try:
+                visualize_agent(args.playback_tick_rate)
                 input("Press enter to view another episode")
             except (KeyboardInterrupt, EOFError):  # Ctrl-C or Ctrl-D ends it
                 print()
