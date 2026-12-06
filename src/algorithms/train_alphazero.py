@@ -70,6 +70,9 @@ HYPERPARAMS = {
     "stall_min": 0,  # minimum extra ticks during a robot stall
     "stall_max": 0,  # maximum extra ticks during a robot stall
     "clean_game_proportion": 0.0,  # share of parallel training games with 0 latency/stalls
+    # Each delayed game draws its own latency_max, 0..=latency_max, at every new game, so the
+    # network sees a spread of delays (False: every delayed game has latency_max)
+    "latency_spread": False,
     # The network also sees each game's latency_max, as an 18th observation channel
     # (utils.set_latency_obs), so it can tell how late its moves land. Off: the 17 channels.
     "latency_obs": False,
@@ -89,6 +92,12 @@ HYPERPARAMS = {
 }
 
 _exit_signal = 0
+
+
+def game_latency(latency_max: int, spread: bool, rng: random.Random) -> int:
+    """A delayed game's latency_max: the run's, or with latency_spread one drawn from
+    0..=latency_max (drawing from rng only then)."""
+    return rng.randint(0, latency_max) if spread else latency_max
 
 
 def _request_exit(signum, _frame) -> None:
@@ -196,7 +205,7 @@ def main() -> None:
 
     def apply_delay(env, delayed: bool) -> None:
         if delayed:
-            env.latency_max = int(cfg.latency_max)
+            env.latency_max = game_latency(int(cfg.latency_max), bool(cfg.latency_spread), rng)
             env.stall_prob = float(cfg.stall_prob)
             env.stall_min = int(cfg.stall_min)
             env.stall_max = int(cfg.stall_max)
@@ -303,6 +312,8 @@ def main() -> None:
                 speed_sampler.record(game_speeds[i], game_moves[i])
                 game_speeds[i], game_moves[i] = speed_sampler.draw(), 0
                 reset_env(env, reset_config(game_speeds[i]))
+                if cfg.latency_spread and has_delay and i >= clean_slots:
+                    env.latency_max = game_latency(int(cfg.latency_max), True, rng)
                 game_progress[i], game_quiet[i] = game_progress_key(env), 0
         store.add(examples)
         t2 = time.perf_counter()

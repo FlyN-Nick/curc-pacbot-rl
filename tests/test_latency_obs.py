@@ -152,7 +152,8 @@ class TrainingTests(unittest.TestCase):
                 [sys.executable, "-m", "algorithms.train_alphazero", "--no-wandb", "--device", "cpu",
                  "--checkpoint-dir", tmp, "--model", "MazeGraphPVNet", "--num_games", "4", "--num_moves", "160",
                  "--num_simulations", "2", "--min_buffer", "16", "--batch_size", "8", "--max_speed", "8",
-                 "--latency_max", "4", "--latency_obs", "true", "--clean_game_proportion", "0.5",
+                 "--latency_max", "4", "--latency_obs", "true", "--latency_spread", "true",
+                 "--clean_game_proportion", "0.5",
                  "--eval_every", "1000000", "--search_eval_every", "1000000", "--checkpoint_every", "160"],
                 cwd=SRC, capture_output=True, text=True, timeout=600)
             self.assertEqual(out.returncode, 0, out.stderr[-2000:])
