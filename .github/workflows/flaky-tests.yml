@@ -1,0 +1,38 @@
+name: Flaky test check
+
+# Runs the suite with the test games and seeds moved (PACBOT_TEST_SEED, see tests/seeding.py),
+# so a test that only passes for the seeds it was written with shows up here, not in a PR
+on:
+  schedule:
+    - cron: "0 9 * * 1"  # Mondays, 4 AM Eastern
+  workflow_dispatch:
+
+jobs:
+  seeds:
+    name: Tests with PACBOT_TEST_SEED=${{ matrix.seed }}
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        seed: [1, 2, 3]
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.2.0
+        with:
+          python-version: "3.12"
+      - name: Install Rust toolchain
+        run: rustup toolchain install stable --profile minimal --no-self-update
+      - name: Cache the Rust build
+        uses: Swatinem/rust-cache@v2.9.3
+        with:
+          workspaces: pacbot_rs -> target
+          key: py3.12
+      - name: Install locked dependencies
+        run: uv sync --locked --python 3.12
+      - name: Build Rust extension
+        run: uv run --project .. --directory pacbot_rs maturin develop --release
+      - name: Run the tests
+        run: uv run --locked python -m unittest discover -s tests -v
+        env:
+          PYTHONPATH: src
+          PACBOT_TEST_SEED: ${{ matrix.seed }}

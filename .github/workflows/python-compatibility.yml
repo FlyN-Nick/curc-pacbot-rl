@@ -58,3 +58,17 @@ jobs:
         run: uv run --locked python -m unittest discover -s tests -v
         env:
           PYTHONPATH: src
+          # The Apple GPU tests run in the next step (see tests/seeding.py)
+          PACBOT_TEST_NO_MPS: "1"
+      - name: Test on the Apple GPU (MPS), retried once
+        # GitHub's macOS runners' GPU now and then fails on its own ("command buffer exited with
+        # error status"); a real bug fails both tries
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          uv run --locked python -m unittest -v test_replay_storage test_parallel_training || {
+            echo "::warning::The MPS tests failed once; retrying"
+            uv run --locked python -m unittest -v test_replay_storage test_parallel_training
+          }
+        env:
+          PYTHONPATH: src:tests
