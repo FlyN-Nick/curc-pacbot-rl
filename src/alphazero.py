@@ -355,6 +355,8 @@ def evaluate_games(net: torch.nn.Module, device: torch.device, env_version: int,
     prob, s_min, s_max = stall_delay()
     if prob > 0.0 and s_max > 0:  # (only when on, so existing logs stay unchanged)
         header["stall_delay"] = [prob, s_min, s_max]
+    if all(g["env"].anger_fix for g in games):  # (logs without it are from before it, or with it off)
+        header["anger_fix"] = True
     if search_delay is not None:  # (only when given, so existing logs stay unchanged)
         search_delay = check_delay(search_delay)
         header["search_delay"] = list(search_delay)

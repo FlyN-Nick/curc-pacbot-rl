@@ -311,6 +311,14 @@ pub struct PacmanGym {
     /// Maximum extra ticks for an occasional robot stall (see `stall_prob`). Kept across resets.
     #[pyo3(get, set)]
     pub stall_max: u32,
+
+    /// If true (the default, unless PACBOT_ANGER_FIX=0 when the game is made), the chase/scatter
+    /// timer stops once the ghosts get angry at 20 pellets, so they chase for the rest of the
+    /// board. If false, it still runs at exactly 20, as in the engine and the competition server
+    /// before https://github.com/Pacbot-Competition/Pacbot-2/pull/22: Pacman could wait there for
+    /// scatter, then eat one more pellet and keep the ghosts in it. Kept across resets.
+    #[pyo3(get, set)]
+    pub anger_fix: bool,
 }
 
 #[cfg(not(feature = "python"))]
@@ -349,6 +357,9 @@ pub struct PacmanGym {
 
     /// See the Python build's field of the same name.
     pub stall_max: u32,
+
+    /// See the Python build's field of the same name.
+    pub anger_fix: bool,
 }
 
 fn modify_bit_u32(num: &mut u32, bit_idx: usize, bit_val: bool) {
@@ -410,6 +421,7 @@ impl PacmanGym {
             stall_prob: 0.0,
             stall_min: 0,
             stall_max: 0,
+            anger_fix: std::env::var("PACBOT_ANGER_FIX").map_or(true, |v| v != "0"),
         };
         s.reset_with_seed(config, seed);
         s
@@ -521,6 +533,19 @@ impl PacmanGym {
         }
     }
 
+    /// Advances the game one tick (see `anger_fix`).
+    fn tick(&mut self) {
+        let mode_steps = self.game_state.mode_steps;
+        self.game_state.step();
+        // The engine counts the timer down at 20 pellets; put the step back
+        if self.anger_fix
+            && self.game_state.get_num_pellets() == variables::ANGER_THRESHOLD1
+            && mode_steps.checked_sub(1) == Some(self.game_state.mode_steps)
+        {
+            self.game_state.mode_steps = mode_steps;
+        }
+    }
+
     /// Performs an action and steps the environment.
     /// Returns (reward, done).
     pub fn step(&mut self, action: Action) -> (i32, bool) {
@@ -532,7 +557,7 @@ impl PacmanGym {
         // Latency: the ghosts move on while Pacman's move is still to come
         let delay = self.draw_latency();
         for _ in 0..delay {
-            self.game_state.step();
+            self.tick();
             if self.is_done()
                 || self.game_state.get_lives() < lives_before
                 || self.game_state.get_level() != level_before
@@ -555,7 +580,7 @@ impl PacmanGym {
             TURN_PENALTY
         };
         for _ in 0..if delayed_out { 0 } else { self.ticks_per_step } {
-            self.game_state.step();
+            self.tick();
             // A step ends at a lost life or a cleared board, so its reward is that event's
             if self.is_done()
                 || self.game_state.get_lives() < lives_before
