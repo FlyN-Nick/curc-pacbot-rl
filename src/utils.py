@@ -451,3 +451,22 @@ def to_device(obj, device: torch.device):
     if isinstance(obj, dict):
         return {k: to_device(v, device) for k, v in obj.items()}
     return obj
+
+
+def upload_checkpoint(run, path: Path, name: str | None = None) -> None:
+    """
+    Saves a checkpoint to the W&B run (an artifact named RUN-FILE, e.g. exp20-model-moves000501760),
+    so it can be deleted here and downloaded again. The file must not change or be deleted until
+    it has uploaded. It is uploaded from where it is: W&B's default is to copy it to ~/.cache/wandb
+    first and keep it there. Training goes on if it fails.
+    """
+    if run is None or run.disabled:
+        return
+    import wandb
+
+    try:
+        artifact = wandb.Artifact(name or f"{path.parent.name}-{path.name.removesuffix('.ckpt.pt')}", type="model")
+        artifact.add_file(str(path), policy="immutable", skip_cache=True)
+        run.log_artifact(artifact)
+    except Exception as e:
+        print(f"Couldn't upload {path}: {e}", flush=True)

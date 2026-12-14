@@ -424,10 +424,12 @@ def main() -> None:
         if moves % cfg.checkpoint_every < rollout_moves:
             save("model-latest.ckpt.pt", rollout + 1)
             save(f"model-moves{moves:09}.ckpt.pt", rollout + 1)
+            utils.upload_checkpoint(run, checkpoint_dir / f"model-moves{moves:09}.ckpt.pt")
         wandb.log(metrics, step=moves)
         progress.set_postfix(score=metrics.get("train_episode_score"), kl=metrics["approx_kl"])
 
     save("model-latest.ckpt.pt", num_rollouts)
+    utils.upload_checkpoint(run, checkpoint_dir / "model-latest.ckpt.pt")
     wandb.finish()
 
 

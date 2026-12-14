@@ -80,7 +80,7 @@ from replay_buffer import ReplayBuffer
 from replay_storage import ReplayStorage
 from dqn_update import EagerUpdate, GraphedUpdate, set_capturable, set_learning_rate
 from timing import time_block
-from utils import lerp, reset_env, step_env_until_done, step_env_once, select_device, OBS_SHAPE, NUM_ACTIONS, DETERMINISTIC_START_CONFIGURATION, ENV_VERSION, checkpoint_env_version, checkpoint_single_model, set_single_model, single_model, make_gym, checkpoint_ghost_next_obs, set_ghost_next_obs, ghost_next_obs, checkpoint_full_game, set_full_game, full_game, training_speeds, NORMAL_SPEED, set_speed_sampling, set_max_speed, SPEED_SAMPLING_MODES, MIN_SPEED
+from utils import upload_checkpoint, lerp, reset_env, step_env_until_done, step_env_once, select_device, OBS_SHAPE, NUM_ACTIONS, DETERMINISTIC_START_CONFIGURATION, ENV_VERSION, checkpoint_env_version, checkpoint_single_model, set_single_model, single_model, make_gym, checkpoint_ghost_next_obs, set_ghost_next_obs, ghost_next_obs, checkpoint_full_game, set_full_game, full_game, training_speeds, NORMAL_SPEED, set_speed_sampling, set_max_speed, SPEED_SAMPLING_MODES, MIN_SPEED
 import parallel_training
 
 
@@ -697,11 +697,7 @@ def _train(replay_buffer, evaluator, actors: bool):
                 shutil.copyfile(metadata_path, iter_ckpt_path)
 
                 if iter_num % 1_000 == 0:
-                    try:
-                        wandb.log_artifact(str(iter_ckpt_path), name=f"q_net-iter{iter_num:07}", type="model")
-                    except Exception:
-                        # Non-fatal: logging artifacts may fail if wandb is disabled.
-                        pass
+                    upload_checkpoint(wandb.run, iter_ckpt_path, name=f"q_net-iter{iter_num:07}")
 
         # Anneal the exploration policy's epsilon.
         replay_buffer.policy.epsilon = exploration_epsilon(iter_num)

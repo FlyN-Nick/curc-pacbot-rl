@@ -371,11 +371,13 @@ def main() -> None:
             if moves % cfg.checkpoint_every < cfg.num_games * 20:
                 save("model-latest.ckpt.pt")
                 save(f"model-moves{moves:09}.ckpt.pt")
+                utils.upload_checkpoint(run, checkpoint_dir / f"model-moves{moves:09}.ckpt.pt")
             wandb.log(metrics, step=moves)
             progress.set_postfix(score=metrics.get("train_episode_score"), stored=len(store))
 
     step = num_steps
     save("model-latest.ckpt.pt")
+    utils.upload_checkpoint(run, checkpoint_dir / "model-latest.ckpt.pt")
     wandb.finish()
 
 
